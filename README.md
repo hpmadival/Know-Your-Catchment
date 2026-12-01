@@ -6,7 +6,7 @@ IMD weather, water balance, land use, crops, soil, erosion, dams and more. An **
 data your own way, and everything can be downloaded as a PDF, an Excel workbook and QSWAT-ready GIS files.
 
 For the 472 gauged CAMELS-IND catchments (with observed streamflow), use the companion app
-[CAMELS-IND Explorer]([https://camels-ind-explorer.streamlit.app](https://hpmadival.github.io/CAMELS-IND-Explorer)). For SWAT input files, use
+[CAMELS-IND Explorer](https://hpmadival.github.io/CAMELS-IND-Explorer). For SWAT input files, use
 [SWAT Saathi](https://swat-saathi.streamlit.app).
 
 ## How it works
