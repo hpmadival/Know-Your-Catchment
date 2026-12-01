@@ -242,7 +242,7 @@ def run(ct):
     r.extra.update(dict(area=A, perimeter=P, basin_length=Lb, flow_length=L, mean_elev=float(z.mean()),
                         min_elev=float(z.min()), max_elev=float(z.max()), mean_slope_deg=float(np.mean(slope_deg[m])),
                         max_order=max_o, Dd=Dd, HI=HI, Rbm=Rbm, Re=(2 / Lb) * math.sqrt(A / math.pi),
-                        Rc=4 * math.pi * A / P ** 2, tc=tc_kirpich, slope_rad=slope_rad.astype("float32")))
+                        Rc=4 * math.pi * A / P ** 2, tc=tc_kirpich, tc_ccp=tc_ccp, tc_giandotti=tc_giandotti, slope_rad=slope_rad.astype("float32")))
     r.notes.append(f"Streams are drawn wherever more than {ct.stream_threshold_km2:g} km² of land drains into a cell. "
                    "Changing this threshold changes stream counts, drainage density and orders, so report it with your results.")
     return r

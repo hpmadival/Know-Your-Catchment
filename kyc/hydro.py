@@ -136,6 +136,11 @@ def run(ct, met=None, lc=None, soil=None, flow=None, progress=None):
             rows.append({"Curve number": int(v), "Share of catchment (%)": round(100 * f, 2)})
         r.tables["Curve number distribution"] = pd.DataFrame(rows)
         r.extra["cn_mean"] = cn_mean
+        sel = lm & np.isin(wc, list(CN_TABLE))
+        key = wc[sel].astype("int32") * 10 + hsg[sel].astype("int32")
+        ku, kc = np.unique(key, return_counts=True)
+        r.extra["cn_combos"] = pd.DataFrame({"Land cover code": ku // 10, "Soil group": ku % 10,
+                                             "Share": kc / kc.sum()})
         if met is not None:
             daily = met.tables["Daily data"].set_index("Date")["Rainfall (mm)"]
             q = sum(f * scs_runoff(daily.values, v) for v, f in zip(u, frac))

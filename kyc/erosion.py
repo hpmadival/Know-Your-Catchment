@@ -97,6 +97,7 @@ def run(ct, met=None, soil=None, crops=None, lc=None, terrain=None):
     total_t = mean_A * ct.area_km2 * 100  # t/year
     Akm2 = ct.area_km2
     sdr = min(1.0, 0.41 * Akm2 ** -0.3)  # Boyce (1975)
+    r.extra.update(dict(mean_A=mean_A, R=R, P=P, sdr=sdr))
     r.metric("Rainfall erosivity R", round(R, 0), "MJ·mm/ha·h·year")
     r.metric("Mean soil loss (RUSLE)", round(mean_A, 2), "t/ha/year")
     r.metric("Gross soil erosion", round(total_t / 1000, 1), "thousand t/year")

@@ -7,7 +7,7 @@ import streamlit as st
 from . import streamflow as F
 
 SECTIONS = ["Hydrograph", "Flow duration curve", "Seasonal pattern", "Water balance by year", "Signatures",
-            "Baseflow", "Flood frequency", "Recession", "Event explorer"]
+            "Baseflow", "Flood frequency", "Recession", "Event explorer", "Rainfall-runoff model (GR4J)"]
 
 
 def _rain(res):
@@ -200,6 +200,8 @@ def show(ct, res):
                 width="stretch")
             st.caption(f"Brutsaert–Nieber recession: −dQ/dt = a Q^b with a = {a:.4g}, b = {b:.2f}, R² = {r2:.2f} "
                        f"({len(X)} pairs from October–May falling stretches).")
+    elif sec == "Rainfall-runoff model (GR4J)":
+        gr4j_section(ct, res, q)
     else:
         pk = F.peaks_table(q, rain)
         st.write("The biggest independent flow peaks (at least 7 days apart). Pick one to see the storm behind it.")
@@ -223,3 +225,82 @@ def show(ct, res):
                 st.caption(f"In this window: rainfall {ev_r:,.0f} mm, runoff {ev_q:,.0f} mm, so about "
                            f"{100 * ev_q / ev_r:.0f} % of the rain left as streamflow." if ev_r > 0 else "")
             st.altair_chart(ch, width="stretch")
+
+
+def gr4j_section(ct, res, q):
+    from . import engineering as G
+    ss = st.session_state
+    st.markdown("<div class='hint'><b>GR4J</b> is a small daily rainfall-runoff model from France (Perrin et al. 2003) "
+                "with just four numbers to tune. It turns the catchment's IMD rainfall and PET into streamflow. The app "
+                "tunes the four numbers on the first part of your record (<b>calibration</b>) and then checks them on "
+                "the rest (<b>validation</b>), which the model has never seen. Once it works, you can fill gaps or "
+                "test 'what if it rains 10 % more'.</div>", unsafe_allow_html=True)
+    met = res.get("Meteorology")
+    if met is None or "Daily data" not in met.tables:
+        st.info("GR4J needs the IMD rainfall and PET of the Meteorology part.")
+        return
+    df = G.gr4j_inputs(met.tables["Daily data"], q, ct.area_km2)
+    obs_days = df["Observed flow (mm/day)"].notna()
+    if obs_days.sum() < 3 * 365:
+        st.warning(f"Your flow and the weather data overlap on only {int(obs_days.sum())} days. GR4J needs at least "
+                   "about three years together. Make the report with a weather period that covers your flow record.")
+        return
+    first, last = df.index[obs_days].min(), df.index[obs_days].max()
+    yrs = list(range(first.year + 1, last.year))
+    c = st.columns([2, 1])
+    cal_end_y = c[0].select_slider("Calibrate up to the end of", yrs, value=yrs[int(len(yrs) * 0.65)] if yrs else last.year,
+                                   key="gr_cal_end", help="Years after this are used for validation.") if len(yrs) > 1 else last.year
+    cal_end = pd.Timestamp(cal_end_y, 12, 31)
+    key = (ss.get("fl_key"), len(q), float(q.sum(skipna=True)), cal_end_y, len(df))
+    if c[1].button("⚙️ Calibrate GR4J", type="primary", width="stretch") or (ss.get("gr_key") == key and "gr_best" in ss):
+        if ss.get("gr_key") != key:
+            bar = st.progress(0.0, "Tuning the four numbers…")
+            best, k = G.calibrate(df, cal_end, progress=lambda f: bar.progress(f, "Tuning the four numbers…"))
+            bar.empty()
+            ss.gr_best, ss.gr_key = best, key
+            for i, v in enumerate(best):
+                ss[f"gr_x{i}"] = round(float(v), 2 if i in (1, 3) else 0)
+    else:
+        st.info("Press **Calibrate GR4J**. It takes about 5–20 seconds.")
+        return
+    st.markdown("**The four numbers** (move them to see how each one changes the flow; the button above resets them)")
+    cols = st.columns(4)
+    x = []
+    for i, (nm, (lo, hi), mean) in enumerate(zip(G.GR4J_NAMES, G.GR4J_BOUNDS, G.GR4J_MEANING)):
+        if f"gr_x{i}" not in ss:
+            ss[f"gr_x{i}"] = round(float(ss.gr_best[i]), 2 if i in (1, 3) else 0)
+        x.append(cols[i].slider(nm, float(lo), float(hi), key=f"gr_x{i}", step=0.01 if i in (1, 3) else 1.0, help=mean))
+    sim = G.gr4j(x, df["Rainfall (mm)"].values, df["PET (mm)"].values)
+    df = df.assign(**{"Simulated flow (mm/day)": sim})
+    warm = df.index >= df.index[0] + pd.Timedelta(days=365)
+    calm = warm & (df.index <= cal_end)
+    valm = warm & (df.index > cal_end)
+    o, s_ = df["Observed flow (mm/day)"].values, df["Simulated flow (mm/day)"].values
+    rows = []
+    for nm, m in [("Calibration", calm), ("Validation", valm)]:
+        if (m & obs_days.values).sum() > 30:
+            rows.append({"Period": nm, "Days": int((m & obs_days.values).sum()), "NSE": round(G.nse(o[m], s_[m]), 2),
+                         "KGE": round(G.kge(o[m], s_[m]), 2), "Volume error (%)": round(G.pbias(o[m], s_[m]), 1)})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption("NSE and KGE: 1 is perfect; above 0.5 is usually called satisfactory for daily flow, above 0.75 good. "
+               "Volume error within ±10 % is good.")
+    y0, y1 = st.select_slider("Years to show", list(range(df.index.year.min(), df.index.year.max() + 1)),
+                              value=(max(df.index.year.max() - 2, df.index.year.min()), df.index.year.max()), key="gr_years")
+    part = df.loc[f"{y0}-01-01":f"{y1}-12-31"]
+    cms = 1 / 86.4 * ct.area_km2
+    plot = pd.DataFrame({"Date": part.index, "Observed": part["Observed flow (mm/day)"] * cms,
+                         "GR4J": part["Simulated flow (mm/day)"] * cms}).melt("Date", var_name="Series",
+                                                                               value_name="Discharge (m³/s)")
+    st.altair_chart(alt.Chart(plot).mark_line(strokeWidth=1.2).encode(
+        alt.X("Date:T", title=None), alt.Y("Discharge (m³/s):Q"),
+        alt.Color("Series:N", scale=alt.Scale(range=["#1f1f1f", "#2a78d6"]))).properties(height=300), width="stretch")
+    filled = df["Observed flow (mm/day)"].isna() & warm
+    out = pd.DataFrame({"Rainfall (mm)": df["Rainfall (mm)"], "PET (mm)": df["PET (mm)"].round(2),
+                        "Observed discharge (m³/s)": (df["Observed flow (mm/day)"] * cms).round(3),
+                        "GR4J discharge (m³/s)": (df["Simulated flow (mm/day)"] * cms).round(3)})
+    out["Observed or GR4J where missing (m³/s)"] = out["Observed discharge (m³/s)"].fillna(out["GR4J discharge (m³/s)"])
+    st.caption(f"The download also gives a gap-free series: your observations, with GR4J used on the "
+               f"{int(filled.sum())} days that have weather data but no flow. Parameters: "
+               + ", ".join(f"{n.split(' –')[0]} = {v:.2f}" for n, v in zip(G.GR4J_NAMES, x)) + ".")
+    st.download_button("⬇️ GR4J results (CSV)", out.rename_axis("Date").to_csv(date_format="%Y-%m-%d").encode("utf-8-sig"),
+                       file_name=f"{ct.name} GR4J.csv", mime="text/csv")

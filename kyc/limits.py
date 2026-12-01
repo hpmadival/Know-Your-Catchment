@@ -53,4 +53,12 @@ LIMITS = [
      "with a note; run it again later."),
     ("Not for design without checks", "This tool is for quick exploration, teaching and first-cut research. Check key "
      "numbers against field data and official sources before design or decisions."),
+    ("Engineering Lab", "The monthly water balance is a simple bucket (Thornthwaite–Mather): good for seasons and "
+     "years, not for single storms. The design flood uses one SCS unit hydrograph for the whole catchment and IMD "
+     "1-day rain × 1.13 as the 24-hour rain; it is a planning check, not a replacement for the CWC flood estimation "
+     "reports, and it is crude above a few thousand km². What-if results only change land cover and rainfall; slope, "
+     "soils and river channels stay the same."),
+    ("GR4J", "GR4J is a lumped model: one set of four numbers for the whole catchment. It struggles where dams, "
+     "diversions or big irrigation withdrawals change the flow, and it needs at least about three years of flow that "
+     "overlap the weather period. Always look at the validation scores, not only the calibration ones."),
 ]
