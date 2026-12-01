@@ -1,8 +1,25 @@
 [theme]
-primaryColor = "#1f5f99"
+primaryColor = "#2a78d6"
+font = "sans serif"
+baseRadius = "medium"
+
+[theme.light]
+primaryColor = "#2a78d6"
 backgroundColor = "#ffffff"
-secondaryBackgroundColor = "#eef3f8"
-textColor = "#1b2a3a"
+secondaryBackgroundColor = "#f3f6fa"
+textColor = "#1f2933"
+
+[theme.dark]
+primaryColor = "#4f95e8"
+backgroundColor = "#0f1419"
+secondaryBackgroundColor = "#1b2330"
+textColor = "#e6e9ee"
 
 [server]
 maxUploadSize = 200
+
+[client]
+toolbarMode = "viewer"
+
+[browser]
+gatherUsageStats = false
