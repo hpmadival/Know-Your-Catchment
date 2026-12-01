@@ -6,7 +6,7 @@ import streamlit as st
 
 from . import engineering as G
 
-SECTIONS = ["Monthly water balance", "Design flood", "What if?"]
+SECTIONS = ["Monthly water balance", "Design flood", "What if?", "Future climate"]
 SOIL_LETTER = {1: "A", 2: "B", 3: "C", 4: "D"}
 
 
@@ -42,8 +42,10 @@ def show(ct, res):
         water_balance(ct, inp)
     elif sec == SECTIONS[1]:
         design_flood(ct, inp)
-    else:
+    elif sec == SECTIONS[2]:
         what_if(ct, inp)
+    else:
+        future_climate(ct, inp)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -269,3 +271,111 @@ def what_if(ct, inp):
     st.caption("Runoff: SCS curve number on every day of the IMD record (normal wetness). Flood: 100-year 24-hour "
                "storm, SCS Type II pattern, SCS unit hydrograph. Erosion: RUSLE with the rainfall factor R and the "
                "land-cover factor C changed; slope and soil stay the same.")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+def future_climate(ct, inp):
+    from . import climate as K
+    ss = st.session_state
+    _hint(f"How the catchment's climate may change by <b>{K.FUTURE[0]}–{K.FUTURE[1]}</b> compared with "
+          f"<b>{K.BASE[0]}–{K.BASE[1]}</b>, from seven high-resolution CMIP6 climate models (HighResMIP, via the free "
+          "Open-Meteo climate service). The app uses only the <b>change</b> each model shows and applies it to the "
+          "catchment's own IMD record (the <b>delta method</b>), then asks: what happens to runoff, water shortage "
+          "and the design flood? Seven models rarely agree exactly, so look at the range, not only the middle value.")
+    key = (ct.name, round(ct.area_km2, 1), tuple(ct.outlet))
+    if st.button("🌡️ Get the future climate", type="primary") and ss.get("clim_key") != key:
+        box = st.empty()
+        try:
+            with st.spinner("Asking the climate service…"):
+                ss.clim = K.fetch(ct.boundary, ct.area_km2, progress=lambda m: box.caption(m))
+                ss.clim_key = key
+            box.empty()
+        except Exception as e:  # noqa: BLE001
+            box.empty()
+            st.error(f"Could not get the future climate: {e}")
+    data = ss.get("clim") if ss.get("clim_key") == key else None
+    if data is None:
+        st.info("Press **Get the future climate** (about 10–40 seconds).")
+        return
+    tab = K.change_table(data)
+    fac = K.monthly_factors(data)
+    k = st.columns(4)
+    for col, (ind, label) in zip(k, [("Yearly rainfall (mm)", "Yearly rainfall"),
+                                     ("Wettest day of the year, Rx1day (mm)", "Wettest day (Rx1day)"),
+                                     ("Mean maximum temperature (°C)", "Day temperature"),
+                                     ("Days at 40 °C or hotter (per year)", "Days at 40 °C or more")]):
+        r = tab[tab["Indicator"] == ind]
+        if len(r):
+            r = r.iloc[0]
+            u = "%" if r["Change unit"] == "%" else (" °C" if r["Change unit"] == "°C" else " days")
+            col.metric(label, f"{r['Median change']:+.1f}{u}", f"models: {r['Lowest model']:+.1f} to {r['Highest model']:+.1f}",
+                       delta_color="off")
+    show = tab[["Indicator", "Change unit", "Median change", "Lowest model", "Highest model",
+                "Models agreeing on the direction"]]
+    st.dataframe(show, hide_index=True, width="stretch")
+    mt = K.monthly_chart_table(data)
+    agg = mt.groupby(["Period", "Month"])["Rainfall (mm)"].agg(["median", "min", "max"]).reset_index()
+    agg["Month name"] = agg["Month"].map(lambda m: pd.Timestamp(2000, m, 1).strftime("%b"))
+    order = [pd.Timestamp(2000, m, 1).strftime("%b") for m in range(1, 13)]
+    band = alt.Chart(agg).mark_area(opacity=0.18).encode(alt.X("Month name:N", sort=order, title=None),
+                                                         alt.Y("min:Q", title="Rainfall (mm per month)"), alt.Y2("max:Q"),
+                                                         alt.Color("Period:N"))
+    line = alt.Chart(agg).mark_line(point=True).encode(alt.X("Month name:N", sort=order), alt.Y("median:Q"),
+                                                       alt.Color("Period:N", scale=alt.Scale(range=["#2a78d6", "#e34948"])),
+                                                       tooltip=["Period", "Month name", alt.Tooltip("median:Q", format=",.0f")])
+    st.altair_chart((band + line).properties(height=280, title="Monthly rainfall in the models (line: middle model, "
+                                                              "band: all models)"), width="stretch")
+
+    # ---- what it means for the catchment
+    st.markdown("#### What it means for this catchment")
+    daily = inp["daily"]
+    rd_now, _, _ = G.design_rain_24h(daily)
+    rx = tab.set_index("Indicator").loc["Wettest day of the year, Rx1day (mm)"]
+    rows = []
+    m_now = G.monthly_inputs(daily)
+    cap = (inp["awc"] or 150.0) * ss.get("eng_root", 1.0)
+    cases = [("Today (IMD record)", None, 0.0), ("Future, middle model", "Rain ratio", rx["Median change"]),
+             ("Future, driest model", "Rain ratio, lowest model", rx["Lowest model"]),
+             ("Future, wettest model", "Rain ratio, highest model", rx["Highest model"])]
+    tc = inp["tc"].get("tc_giandotti" if ct.area_km2 > 250 else "tc") or 6.0
+    cn, sh = G.combos_or_single(inp["combos"], 75.0)
+    for name, col, rxc in cases:
+        d = daily if col is None else K.future_daily(daily, fac, col)
+        m = G.monthly_inputs(d)
+        wb = G.thornthwaite_mather(m, cap, ss.get("eng_quick", 5) / 100, ss.get("eng_rel", 50) / 100)
+        _, yearly = G.water_balance_summary(wb)
+        ym = yearly.mean()
+        row = {"Case": name, "Rainfall (mm/yr)": round(ym["Rainfall (mm)"]), "Potential ET (mm/yr)": round(ym["Potential ET (mm)"]),
+               "Runoff and recharge (mm/yr)": round(ym["Runoff (mm)"]),
+               "Water shortage (mm/yr)": round(ym["Water shortage, PET minus AET (mm)"])}
+        if 100 in rd_now:
+            p100 = rd_now[100] * (1 + rxc / 100)
+            _, s = G.design_hydrograph(p100, ct.area_km2, tc, cn, sh, "II")
+            row["100-year 24-hour rain (mm)"] = round(p100)
+            row["100-year flood peak (m³/s)"] = round(s["Peak discharge (m³/s)"])
+        rows.append(row)
+    imp = pd.DataFrame(rows)
+    st.dataframe(imp, hide_index=True, width="stretch")
+    st.caption("Water balance: Thornthwaite–Mather with the settings of the Monthly water balance section. PET is "
+               "raised with the warming (Hargreaves temperature term). Flood: 100-year design rain scaled by the "
+               "models' change in the wettest day, normal ground, SCS unit hydrograph.")
+    with st.expander("Monthly change factors and every model"):
+        f2 = fac.copy()
+        f2.index = [pd.Timestamp(2000, m, 1).strftime("%b") for m in f2.index]
+        st.dataframe(f2.round(3).reset_index(names="Month"), hide_index=True, width="stretch")
+        st.dataframe(tab, hide_index=True, width="stretch")
+        st.caption(f"Points used: {len(data['points'])} · models: {', '.join(data['base'])}.")
+    fut = K.future_daily(daily, fac)
+    b = st.columns(3)
+    b[0].download_button("⬇️ Climate change table (CSV)", tab.to_csv(index=False).encode("utf-8-sig"),
+                         file_name=f"{ct.name} climate change.csv", mime="text/csv")
+    b[1].download_button("⬇️ What it means (CSV)", imp.to_csv(index=False).encode("utf-8-sig"),
+                         file_name=f"{ct.name} climate impact.csv", mime="text/csv")
+    b[2].download_button("⬇️ Future daily weather, middle model (CSV)",
+                         data=lambda: fut.drop(columns=[c for c in ["Rainfall source"] if c in fut]).round(3)
+                         .to_csv(index=False, date_format="%Y-%m-%d").encode("utf-8-sig"),
+                         file_name=f"{ct.name} future daily weather {K.FUTURE[0]}-{K.FUTURE[1]}.csv", mime="text/csv")
+    _hint("The future daily file is your IMD record with each month's rain scaled and temperatures raised by the "
+          "middle model's change, so it keeps today's day-to-day pattern. Use it in SWAT, HEC-HMS or GR4J to test "
+          "your catchment under the future climate. Only one emission path is available here (HighResMIP, close to "
+          "a high-emission future) and only up to 2050.")

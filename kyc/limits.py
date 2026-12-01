@@ -61,4 +61,17 @@ LIMITS = [
     ("GR4J", "GR4J is a lumped model: one set of four numbers for the whole catchment. It struggles where dams, "
      "diversions or big irrigation withdrawals change the flow, and it needs at least about three years of flow that "
      "overlap the weather period. Always look at the validation scores, not only the calibration ones."),
+    ("Future climate", "Comes from seven high-resolution CMIP6 models (HighResMIP) through the free Open-Meteo "
+     "climate service: one emission path only (close to a high-emission future) and only up to 2050. The models are "
+     "20–50 km wide, so small catchments get the change of the surrounding region. The app uses only the change "
+     "between 1995–2014 and 2031–2050 (delta method), which keeps today's day-to-day pattern and does not capture "
+     "changes in how rain falls within a month. For SSP2-4.5 or the end of the century, see the World Bank Climate "
+     "Change Knowledge Portal or NEX-GDDP-CMIP6."),
+    ("Satellite", "Sentinel-2 pictures exist from 2017. During the monsoon most scenes are cloudy, so the water map can "
+     "have holes. NDWI can miss water under weeds or very muddy water and can mark wet fields or shadows as water; "
+     "move the threshold and check against the photo. Big catchments are shown with coarser pixels."),
+    ("3D view", "The interactive view uses the AWS Terrain Tiles for the ground (not the app's DEM), so small "
+     "differences from the app's own heights are normal. The boundary and streams are lifted with the app's DEM."),
+    ("Compare", "Cards only hold the numbers the report made. Compare catchments made with the same report type and "
+     "a similar weather period, and remember that numbers like stream counts depend on the stream threshold."),
 ]
