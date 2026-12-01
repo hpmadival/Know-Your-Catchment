@@ -14,22 +14,45 @@ CN_TABLE = {10: (30, 55, 70, 77), 20: (48, 67, 77, 83), 30: (49, 69, 79, 84), 40
 
 def modis_et(grid, mask, years, progress=None):
     """Yearly actual evapotranspiration from MODIS MOD16A3GF (500 m)."""
-    out = {}
-    for y in years:
-        if progress: progress(f"MODIS evapotranspiration {y}…")
-        items = stac_search("modis-16A3GF-061", grid.bounds_wgs84(), datetime=f"{y}-01-01/{y}-12-31")
-        if not items:
-            continue
+    from .prefetch import pmap
+    if progress: progress(f"MODIS evapotranspiration, {len(years)} years, 6 at a time…")
+    years = list(years)
+    if not years:
+        return pd.Series(dtype=float, name="Actual ET, MODIS (mm)")
+    found = stac_search("modis-16A3GF-061", grid.bounds_wgs84(),
+                        datetime=f"{min(years)}-01-01/{max(years)}-12-31", limit=500)
+    by_year = {}
+    for it in found:
+        d = it.datetime or pd.to_datetime(it.properties.get("start_datetime"))
+        by_year.setdefault(pd.Timestamp(d).year, []).append(it)
+
+    def one(y):
         acc = np.full(grid.shape, np.nan, dtype="float32")
-        for it in items:
+        for it in by_year.get(y, []):
             a = warp_to_grid(it.assets["ET_500m"].href, grid, "bilinear", nodata=32767)
             a[a > 32700] = np.nan
             f = np.isnan(acc) & ~np.isnan(a)
             acc[f] = a[f] * 0.1
         v = acc[mask]
-        if np.any(~np.isnan(v)):
-            out[y] = float(np.nanmean(v))
+        return float(np.nanmean(v)) if np.any(~np.isnan(v)) else None
+    vals = pmap(one, years, workers=6)
+    out = {y: v for y, v in zip(years, vals) if v is not None}
     return pd.Series(out, name="Actual ET, MODIS (mm)")
+
+
+def et_grid(ct):
+    g = ct.grid.coarser(500)
+    m = rasterize_mask(ct.boundary, g)
+    if m.sum() == 0:
+        m = rasterize_mask(ct.boundary.buffer(0.004), g)
+    return g, m
+
+
+def et_years(available=None):
+    years = list(range(2001, 2025))
+    if available is not None:
+        years = [y for y in years if y in set(available)] or years[-10:]
+    return years
 
 
 def fu_curve(phi, w=2.6):
@@ -62,16 +85,13 @@ def run(ct, met=None, lc=None, soil=None, flow=None, progress=None):
         ann = met.extra["annual"]
         P_ann = ann.set_index("Year")["Annual rainfall (mm)"]
         PET_ann = ann.set_index("Year")["PET Penman-Monteith (mm)"]
-    g = ct.grid.coarser(500)
-    m = rasterize_mask(ct.boundary, g)
-    if m.sum() == 0:
-        m = rasterize_mask(ct.boundary.buffer(0.004), g)
-    years = list(range(2001, 2025))
-    if P_ann is not None:
-        years = [y for y in years if y in P_ann.index] or years[-10:]
+    g, m = et_grid(ct)
+    years = et_years(P_ann.index if P_ann is not None else None)
     et = None
     try:
-        et = modis_et(g, m, years, progress)
+        from . import prefetch as P
+        if progress: progress("MODIS evapotranspiration (may already be downloading in the background)…")
+        et = P.get(("et", P.grid_key(g), tuple(years)), modis_et, g, m, years)
     except Exception as e:  # noqa: BLE001
         r.errors.append(f"MODIS evapotranspiration could not be read: {str(e)[:160]}")
     if et is not None and len(et) and P_ann is not None:

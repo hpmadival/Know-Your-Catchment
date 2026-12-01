@@ -171,7 +171,10 @@ def run(ct, progress=None, user_dams=None):
     # ---------------- OpenStreetMap
     osm = None
     try:
-        osm = osm_layers(ct.boundary, progress)
+        from . import prefetch as P
+        if progress: progress("OpenStreetMap water features (may already be downloading in the background)…")
+        osm = P.get(("osm", ct.boundary.geometry.iloc[0].wkt[:300], len(ct.boundary.geometry.iloc[0].wkt)),
+                    osm_layers, ct.boundary)
     except Exception as e:  # noqa: BLE001
         r.errors.append(str(e)[:220])
     canals_u = res_u = None

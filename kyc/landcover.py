@@ -47,13 +47,16 @@ def ndvi_stack(grid, start_year, end_year, progress=None, mask=None):
         by_date.setdefault(pd.Timestamp(d).tz_localize(None).normalize(), []).append(it)
     dates = sorted(by_date)
     stack = np.full((len(dates),) + grid.shape, np.nan, dtype="float32")
-    for i, d in enumerate(dates):
-        if progress and i % 5 == 0:
-            progress(f"MODIS NDVI: scene {i + 1} of {len(dates)}…")
-        for it in by_date[d]:
+    if progress:
+        progress(f"MODIS NDVI: reading {len(dates)} dates, 8 at a time…")
+
+    def one(i):
+        for it in by_date[dates[i]]:
             a = warp_to_grid(it.assets["250m_16_days_NDVI"].href, grid, "bilinear", nodata=-3000)
             fill = np.isnan(stack[i]) & ~np.isnan(a)
             stack[i][fill] = a[fill] * 0.0001
+    from .prefetch import pmap
+    pmap(one, range(len(dates)), workers=8)
     stack[(stack < -0.2) | (stack > 1)] = np.nan
     return pd.DatetimeIndex(dates), stack
 
@@ -66,7 +69,8 @@ def run_landcover(ct, progress=None, io_years=None):
     g = lulc_grid(ct)
     m = rasterize_mask(ct.boundary, g)
     if progress: progress("Reading ESA WorldCover 10 m land cover…")
-    wc = fetch_worldcover(g)
+    from . import prefetch as P
+    wc = P.get(("worldcover", P.grid_key(g)), fetch_worldcover, g)
     wc_m = np.where(m, wc, np.nan)
     t = class_area_table(wc, m, WORLDCOVER, g.cell_area_km2, "Land cover class")
     r.tables["ESA WorldCover 2021 land cover"] = t
@@ -94,12 +98,17 @@ def run_landcover(ct, progress=None, io_years=None):
         io_years = list(range(2017, 2025))
     series = {}
     maps = {}
-    for y in io_years:
-        if progress: progress(f"Reading Esri 10 m land cover for {y}…")
+    from .prefetch import pmap
+    if progress and io_years: progress(f"Reading Esri 10 m land cover for {len(io_years)} years, 4 at a time…")
+
+    def one(y):
         try:
-            a = fetch_iolulc(g, y)
+            return fetch_iolulc(g, y)
         except Exception:  # noqa: BLE001
-            a = None
+            return None
+    got = dict(zip(io_years, pmap(one, io_years, workers=4)))
+    for y in io_years:
+        a = got[y]
         if a is None or np.isnan(a[m]).all():
             continue
         maps[y] = a
@@ -170,7 +179,9 @@ def run_crops(ct, lc_result=None, start_year=2021, end_year=2023, progress=None,
         frac = (wc == 40).astype("float32")
     cropland = (frac >= 0.5) & m
 
-    dates, stack = ndvi_stack(g, start_year, end_year, progress)
+    from . import prefetch as P
+    if progress: progress(f"MODIS NDVI {start_year}–{end_year} (may already be downloading in the background)…")
+    dates, stack = P.get(("ndvi", P.grid_key(g), start_year, end_year), ndvi_stack, g, start_year, end_year)
     mean_all = np.array([np.nanmean(s[m]) if np.any(~np.isnan(s[m])) else np.nan for s in stack])
     mean_crop = np.array([np.nanmean(s[cropland]) if cropland.any() and np.any(~np.isnan(s[cropland])) else np.nan
                           for s in stack])

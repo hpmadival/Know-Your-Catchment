@@ -67,10 +67,12 @@ def power_catchment(poly, start, end, progress=None, max_cells=16):
     if len(w) > max_cells:
         w = w.sort_values("w", ascending=False).head(max_cells)
         w["w"] = w["w"] / w["w"].sum()
+    from .prefetch import pmap
+    if progress: progress(f"NASA POWER: {len(w)} cell(s) at once…")
+    rows = list(w.itertuples())
+    parts = pmap(lambda r: power_point(r.lon, r.lat, start, end) * r.w, rows, workers=4)
     total = None
-    for i, (_, row) in enumerate(w.iterrows()):
-        if progress: progress(f"NASA POWER: cell {i + 1} of {len(w)}…")
-        d = power_point(row.lon, row.lat, start, end) * row.w
+    for d in parts:
         total = d if total is None else total.add(d, fill_value=0)
     total = total.rename(columns=POWER_NAMES)
     return total, len(w)
@@ -128,7 +130,9 @@ def get_daily(ct, start, end, progress=None, elev=None, power_cells=1, subbasins
     poly = ct.boundary.geometry.iloc[0]
     info = {}
     say("NASA POWER: humidity, wind and sunshine…")
-    power, n = power_catchment(poly, start, end, progress, max_cells=power_cells)
+    from . import prefetch as P
+    power, n = P.get(("power", poly.wkb_hex[:200], len(poly.wkb), start, end, power_cells), power_catchment,
+                     poly, start, end, progress, max_cells=power_cells)
     info["power_cells"] = n
     df = power.copy()
     df["Rainfall source"] = "NASA POWER (IMD not available)"
@@ -140,7 +144,7 @@ def get_daily(ct, start, end, progress=None, elev=None, power_cells=1, subbasins
         info["sub_note"] = (f"Weather for each subbasin is made only up to {MAX_SUBBASIN_SITES} subbasins; "
                             "choose a bigger stream threshold to get it.")
     try:
-        res = T.pull_data(sites, ["rain", "tmax", "tmin"], int(start), int(end), IMD_DIR, add_pet=True,
+        res = T.pull_data(sites, ["rain", "tmax", "tmin"], int(start), int(end), IMD_DIR, add_pet=True, parallel=5,
                           progress=lambda f, m: say(f"IMD: {m} ({100 * f:.0f} %)"))
         info["imd_result"] = res
         info["imd_problems"] = res.problems

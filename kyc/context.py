@@ -100,12 +100,13 @@ def run(ct, water=None, progress=None, admin=None):
     A = ct.area_km2
     bnd = ct.boundary.to_crs(utm)
     pool = ThreadPoolExecutor(max_workers=3)
-    pop_job = pool.submit(worldpop_total, ct.boundary)          # population starts at once, in parallel
+    from . import prefetch as P
+    pop_job = pool.submit(P.get, ("pop", ct.boundary.geometry.iloc[0].wkt[:300]), worldpop_total, ct.boundary)
     if admin is None:
-        pool.submit(admin_layer, "ADM1")                        # states too
+        P.start(("adm1",), admin_layer, "ADM1")                 # states too
     try:
         if progress: progress("Finding the districts and states the catchment covers (geoBoundaries)…")
-        adm = admin if admin is not None else admin_layer("ADM2")
+        adm = admin if admin is not None else P.get(("adm2",), admin_layer, "ADM2")
         cand = adm[adm.intersects(ct.boundary.geometry.iloc[0])].to_crs(utm)
         if len(cand):
             cand["Area in catchment (km²)"] = cand.geometry.intersection(bnd.geometry.iloc[0]).area / 1e6
@@ -116,7 +117,7 @@ def run(ct, water=None, progress=None, admin=None):
             out["Share of catchment (%)"] = (100 * out["Area in catchment (km²)"] / A).round(2)
             # state names come from the ADM1 layer
             try:
-                st = admin_layer("ADM1")
+                st = P.get(("adm1",), admin_layer, "ADM1")
                 cen = cand.copy()
                 cen["geometry"] = cand.geometry.representative_point()
                 j = gpd.sjoin(cen.to_crs("EPSG:4326"), st[["shapeName", "geometry"]].rename(columns={"shapeName": "State"}),

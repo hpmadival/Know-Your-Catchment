@@ -82,12 +82,16 @@ def k_factor_williams(sand, silt, clay, oc_pct):
 
 
 def fetch_soilgrids(grid, progress=None):
+    from .prefetch import pmap
+    if progress: progress(f"SoilGrids: {len(PROPS) * len(DEPTHS)} layers, 7 at a time…")
+    jobs = [(p, d) for p in PROPS for d, _ in DEPTHS]
+    got = dict(zip(jobs, pmap(lambda pd_: warp_to_grid(SOILGRIDS.format(p=pd_[0], d=pd_[1]), grid, "bilinear",
+                                                       nodata=-32768), jobs, workers=7)))
     out = {}
     for p, (label, div, unit) in PROPS.items():
         acc, wsum = None, None
         for d, w in DEPTHS:
-            if progress: progress(f"SoilGrids: {label.lower()} {d}…")
-            a = warp_to_grid(SOILGRIDS.format(p=p, d=d), grid, "bilinear", nodata=-32768)
+            a = got[(p, d)]
             if p in ("bdod", "phh2o"):
                 a[a <= 0] = np.nan
             v = a / div
@@ -105,7 +109,9 @@ def run(ct, progress=None, soil=None):
     if m.sum() == 0:
         m = rasterize_mask(ct.boundary.buffer(0.002), g)
     if soil is None:
-        soil = fetch_soilgrids(g, progress)
+        from . import prefetch as P
+        if progress: progress("SoilGrids (may already be downloading in the background)…")
+        soil = P.get(("soil", P.grid_key(g)), fetch_soilgrids, g)
     sand, silt, clay = soil["sand"], soil["silt"], soil["clay"]
     tot = sand + silt + clay
     sand, silt, clay = 100 * sand / tot, 100 * silt / tot, 100 * clay / tot
