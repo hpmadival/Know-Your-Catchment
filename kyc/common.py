@@ -5,9 +5,6 @@ import warnings
 
 import numpy as np
 
-# pysheds 0.5 still calls np.in1d, which newer numpy removed.
-if not hasattr(np, "in1d"):
-    np.in1d = np.isin
 
 import matplotlib
 matplotlib.use("Agg")

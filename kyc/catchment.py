@@ -1,4 +1,16 @@
-"""Defining the catchment: DEM download, delineation from an outlet, or an uploaded shape."""
+"""Defining the catchment, the SWAT Saathi way (pyflwdir, Deltares).
+
+In plain words:
+  1. Click an outlet: the Copernicus DEM is read in a 50 km square around it at 90 m. Water is
+     routed (D8), the point is moved onto the biggest river within 1 km, and every cell that
+     drains to it is collected. If the catchment touches the edge, the square is doubled (up to
+     300 km) and it is done again.
+  2. The catchment is then re-traced at 30 m inside its own box for a sharp boundary (if it is
+     small enough for the free server's memory).
+  3. Or upload a boundary: the DEM is read for its box and the same routing is done inside it.
+  4. Streams and subbasins are made for a stream threshold (km² of land draining into a cell).
+     Each threshold's result is remembered, so moving the slider back is instant.
+"""
 import math
 import os
 import tempfile
@@ -10,83 +22,98 @@ import geopandas as gpd
 from shapely.geometry import Point, shape, box
 from shapely.ops import unary_union
 
-from .common import Grid, utm_epsg, rasterize_mask, mosaic_collection, stac_search
+from .common import Grid, utm_epsg, rasterize_mask
 
-# D8 direction codes used by pysheds: N, NE, E, SE, S, SW, W, NW
-DIRMAP = (64, 128, 1, 2, 4, 8, 16, 32)
-OFFSETS = {64: (-1, 0), 128: (-1, 1), 1: (0, 1), 2: (1, 1),
-           4: (1, 0), 8: (1, -1), 16: (0, -1), 32: (-1, -1)}
+# D8 codes (ESRI style, the same in pyflwdir): E, SE, S, SW, W, NW, N, NE
+OFFSETS = {1: (0, 1), 2: (1, 1), 4: (1, 0), 8: (1, -1), 16: (0, -1), 32: (-1, -1), 64: (-1, 0), 128: (-1, 1)}
+NODATA = -9999.0
+MAX_CELLS = 12_000_000          # largest grid the free server can route comfortably
+MAX_SUBBASINS = 400
+BURN_DEPTH_M = 10.0
+DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+RIVERS_FILE = os.path.join(DATA_DIR, "india-wris-rivers.gpkg")
+NICE = [0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 75, 100, 150, 200, 300, 500, 750,
+        1000, 1500, 2000, 3000, 5000]
 
-MAX_SEARCH_RADIUS_KM = 150
+
+class TraceError(Exception):
+    """The catchment could not be traced."""
 
 
 class Catchment:
-    """Everything we know about the catchment's shape and terrain."""
+    """Everything known about the catchment's shape and terrain."""
 
     def __init__(self):
         self.name = "My catchment"
         self.boundary = None        # GeoDataFrame, EPSG:4326
-        self.outlet = None          # (lon, lat)
-        self.outlet_given = None    # what the user gave before snapping
+        self.outlet = None          # (lon, lat), on the river
+        self.outlet_given = None
         self.snap_distance_m = 0.0
         self.grid = None
-        self.dem = None             # raw DEM on grid
+        self.dem = None             # raw DEM (NaN = no data)
         self.dem_filled = None
         self.mask = None
-        self.fdir = None
-        self.acc = None             # number of upstream cells
-        self.streams = None         # boolean stream cells
-        self.order = None           # Strahler order raster
-        self.stream_lines = None    # GeoDataFrame of stream segments
-        self.dist = None            # flow distance to outlet (m)
-        self.hand = None
+        self.flw = None             # pyflwdir flow directions
+        self.upa = None             # upstream area (km²)
+        self.fdir = None            # D8 codes as an array
+        self.acc = None             # upstream cells
+        self.outlet_idx = 0
+        self.dist = None            # flow distance to the outlet (m)
+        self.flowpath = None
         self.method = ""
         self.warnings = []
-        self.stream_threshold_km2 = 1.0
-        self.gauge = None           # dict of the CWC gauge, if one was used
-        self.flowpath = None        # DataFrame: distance, elevation, x, y
+        self.burned = False
+        self.search_km = 0
+        self.networks = {}          # stream threshold -> network dict
+        self.stream_threshold_km2 = None
+        # filled in by set_threshold()
+        self.streams = self.order = self.stream_lines = self.hand = None
+        self.sub = self.subbasins = self.sub_table = None
+        self.n_unassigned = 0
 
     @property
     def area_km2(self):
         return float(self.mask.sum() * self.grid.cell_area_km2)
 
-    @property
-    def utm(self):
-        return self.grid.crs
-
 
 # ----------------------------------------------------------------------------
-# Reading user files
+# Reading uploads
 # ----------------------------------------------------------------------------
 def read_vector_upload(uploaded_files):
-    """Read a zipped shapefile, a set of .shp/.shx/.dbf/.prj files, GeoJSON, KML or GPKG."""
+    """A zipped shapefile, a set of .shp/.shx/.dbf/.prj files, GeoJSON, KML or GeoPackage, or a
+    CSV with Latitude and Longitude columns."""
     tmp = tempfile.mkdtemp()
-    paths = []
     for f in uploaded_files:
         p = os.path.join(tmp, f.name)
         with open(p, "wb") as fh:
             fh.write(f.getbuffer())
-        paths.append(p)
         if p.lower().endswith(".zip"):
             with zipfile.ZipFile(p) as z:
                 z.extractall(tmp)
-    cands = []
+    cands, csvs = [], []
     for root, _, files in os.walk(tmp):
         for fn in files:
-            if fn.lower().endswith((".shp", ".geojson", ".json", ".kml", ".gpkg")):
+            low = fn.lower()
+            if low.endswith((".shp", ".geojson", ".json", ".kml", ".gpkg")):
                 cands.append(os.path.join(root, fn))
-    if not cands:
-        raise ValueError("No shapefile (.shp), GeoJSON, KML or GeoPackage found in the upload.")
-    p = cands[0]
-    if p.lower().endswith(".kml"):
-        gdf = gpd.read_file(p, driver="KML")
+            elif low.endswith(".csv"):
+                csvs.append(os.path.join(root, fn))
+    note = ""
+    if cands:
+        gdf = gpd.read_file(cands[0])
+    elif csvs:
+        df = pd.read_csv(csvs[0])
+        lat = next((c for c in df.columns if c.strip().lower() in ("latitude", "lat", "y", "lat dd")), None)
+        lon = next((c for c in df.columns if c.strip().lower() in ("longitude", "lon", "long", "x", "lon dd")), None)
+        if lat is None or lon is None:
+            raise ValueError("The CSV needs Latitude and Longitude columns.")
+        df = df.dropna(subset=[lat, lon])
+        gdf = gpd.GeoDataFrame(df, geometry=gpd.points_from_xy(df[lon], df[lat]), crs="EPSG:4326")
     else:
-        gdf = gpd.read_file(p)
+        raise ValueError("No shapefile (.shp), GeoJSON, KML, GeoPackage or CSV found in the upload.")
     if gdf.crs is None:
         gdf = gdf.set_crs("EPSG:4326")
         note = "The file had no coordinate system (.prj missing), so latitude/longitude was assumed."
-    else:
-        note = ""
     return gdf.to_crs("EPSG:4326"), note
 
 
@@ -109,163 +136,424 @@ def outlet_from_upload(gdf):
 
 
 # ----------------------------------------------------------------------------
-# CWC gauge list
+# DEM and routing
 # ----------------------------------------------------------------------------
-GAUGE_COLUMNS = ["Station name", "Station code", "River", "Basin", "State",
-                 "Latitude", "Longitude", "Catchment area (km²)"]
-
-
-def load_gauges(path_or_buffer):
-    """Read the CWC gauge list and tidy up the column names."""
-    df = pd.read_csv(path_or_buffer, dtype=str)
-    rename = {}
-    for c in df.columns:
-        k = c.strip().lower().replace("_", " ")
-        if k in ("lat", "latitude", "gauge lat", "lat dd"):
-            rename[c] = "Latitude"
-        elif k in ("lon", "long", "longitude", "gauge lon", "lon dd"):
-            rename[c] = "Longitude"
-        elif k in ("name", "station", "station name", "gauge name", "site name"):
-            rename[c] = "Station name"
-        elif k in ("code", "station code", "gauge id", "gauge code", "id", "site id"):
-            rename[c] = "Station code"
-        elif k in ("river", "river name"):
-            rename[c] = "River"
-        elif k in ("basin", "basin name"):
-            rename[c] = "Basin"
-        elif k in ("state",):
-            rename[c] = "State"
-        elif "area" in k:
-            rename[c] = "Catchment area (km²)"
-    df = df.rename(columns=rename)
-    if "Latitude" not in df or "Longitude" not in df:
-        raise ValueError("The gauge file needs Latitude and Longitude columns.")
-    for c in ["Latitude", "Longitude", "Catchment area (km²)"]:
-        if c in df:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-    for c in GAUGE_COLUMNS:
-        if c not in df:
-            df[c] = np.nan if "area" in c.lower() else ""
-    df = df.dropna(subset=["Latitude", "Longitude"])
-    df["Station name"] = df["Station name"].astype(str)
-    df["Label"] = (df["Station name"] + " — " + df["River"].astype(str) +
-                   " (" + df["Station code"].astype(str) + ")")
-    return df[GAUGE_COLUMNS + ["Label"]].reset_index(drop=True)
-
-
-# ----------------------------------------------------------------------------
-# DEM
-# ----------------------------------------------------------------------------
-def choose_resolution(side_km):
-    """Finer cells for small areas, coarser cells for big ones (keeps memory safe)."""
-    res = side_km * 1000 / 3000.0
-    res = max(30.0, math.ceil(res / 10.0) * 10.0)
-    return res
-
-
 def fetch_dem(grid):
-    """Copernicus GLO-30 DEM, with NASADEM as a backup."""
-    try:
-        dem = mosaic_collection("cop-dem-glo-30", "data", grid, resampling="bilinear")
-        src = "Copernicus GLO-30 DEM"
-    except Exception:
-        dem = mosaic_collection("nasadem", "elevation", grid, resampling="bilinear")
-        src = "NASADEM"
-    if np.isnan(dem).all():
-        raise RuntimeError("The DEM came back empty for this area.")
-    # sea and gaps: fill with the lowest valid value so flow still works
-    dem = np.where(np.isnan(dem), np.nanmin(dem), dem).astype("float32")
-    return dem, src
+    """Copernicus DEM from its free AWS copy (kept as its own function so tests can swap it)."""
+    from .dem import build_dem
+    return build_dem(grid), f"Copernicus GLO-{30 if grid.res < 60 else 90} DEM"
 
 
-def make_grid_around(lon, lat, half_side_km, res=None):
-    epsg = utm_epsg(lon, lat)
+def river_burn_mask(grid):
+    """Cells crossed by the 110 major India-WRIS rivers (burned into the DEM)."""
+    if not os.path.exists(RIVERS_FILE):
+        return None
+    from rasterio.features import rasterize
+    rv = gpd.read_file(RIVERS_FILE, bbox=tuple(grid.bounds_wgs84()))
+    if rv.empty:
+        return None
+    rv = rv.to_crs(grid.crs)
+    m = rasterize([(g, 1) for g in rv.geometry if g is not None], out_shape=grid.shape,
+                  transform=grid.transform, fill=0, dtype="uint8").astype(bool)
+    return m if m.any() else None
+
+
+def route(dem, grid, burn=True):
+    """Fill sinks, D8 flow directions and upstream area (pyflwdir)."""
+    import pyflwdir
+    d = np.where(np.isnan(dem), NODATA, dem).astype("float32")
+    burned = False
+    if burn:
+        try:
+            bm = river_burn_mask(grid)
+        except Exception:  # noqa: BLE001
+            bm = None
+        if bm is not None:
+            d = np.where(bm & (d != NODATA), d - BURN_DEPTH_M, d).astype("float32")
+            burned = True
+    filled, d8 = pyflwdir.dem.fill_depressions(d, outlets="edge", nodata=NODATA)
+    flw = pyflwdir.from_array(d8, ftype="d8", transform=grid.transform, latlon=False)
+    upa = flw.upstream_area(unit="km2")
+    upa = np.where(upa < 0, 0, upa)
+    return flw, upa, filled, burned
+
+
+def _snap(upa, grid, x, y, snap_m, valid=None, target_km2=None):
+    """The cell near (x, y) with the biggest drainage area (or the one closest to target_km2)."""
+    rows, cols = np.indices(upa.shape)
+    cx, cy = grid.transform * (cols + 0.5, rows + 0.5)
+    near = (cx - x) ** 2 + (cy - y) ** 2 <= max(snap_m, grid.res) ** 2
+    if valid is not None:
+        near &= valid
+    if not near.any():
+        raise TraceError("The point is outside the elevation data.")
+    pick = np.where(near, -np.abs(upa - target_km2), -np.inf) if target_km2 else np.where(near, upa, -1.0)
+    idx = int(np.argmax(pick))
+    r, c = np.unravel_index(idx, upa.shape)
+    sx, sy = grid.transform * (c + 0.5, r + 0.5)
+    return idx, float(sx), float(sy)
+
+
+def _touches_edge(mask):
+    return bool(mask[0, :].any() or mask[-1, :].any() or mask[:, 0].any() or mask[:, -1].any())
+
+
+def _join_corners(mask):
+    """D8 cells can touch only at a corner; add a side cell so the outline is one piece."""
+    m = mask.copy()
+    for _ in range(4):
+        a, b, c, d = m[:-1, :-1], m[:-1, 1:], m[1:, :-1], m[1:, 1:]
+        d1, d2 = a & d & ~b & ~c, b & c & ~a & ~d
+        if not (d1.any() or d2.any()):
+            break
+        m[:-1, 1:] |= d1
+        m[:-1, :-1] |= d2
+    return m
+
+
+def polygonize(mask, grid):
+    import shapely
+    from rasterio.features import shapes
+    from shapely.geometry import Polygon
+    m = _join_corners(mask)
+    polys = [shape(g) for g, v in shapes(m.astype("uint8"), mask=m, transform=grid.transform) if v == 1]
+    if not polys:
+        raise TraceError("Could not turn the catchment into a polygon.")
+    poly = shapely.union_all(polys).buffer(0)
+    if poly.geom_type == "MultiPolygon":
+        poly = max(poly.geoms, key=lambda p: p.area)
+    poly = Polygon(poly.exterior).simplify(grid.res / 2)
+    return gpd.GeoDataFrame({"Name": ["Catchment"]}, geometry=[poly], crs=grid.crs)
+
+
+def _to_wgs(grid, x, y):
     from pyproj import Transformer
-    t = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
-    x, y = t.transform(lon, lat)
-    h = half_side_km * 1000
-    res = res or choose_resolution(2 * half_side_km)
-    return Grid.from_bounds(f"EPSG:{epsg}", (x - h, y - h, x + h, y + h), res)
+    return Transformer.from_crs(grid.crs, "EPSG:4326", always_xy=True).transform(x, y)
 
 
-def make_grid_for_polygon(boundary, buffer_km=3.0):
-    c = boundary.geometry.iloc[0].centroid
-    epsg = utm_epsg(c.x, c.y)
-    b = boundary.to_crs(epsg).total_bounds
-    side = max(b[2] - b[0], b[3] - b[1]) / 1000 + 2 * buffer_km
-    res = choose_resolution(side)
-    pad = buffer_km * 1000
-    return Grid.from_bounds(f"EPSG:{epsg}", (b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad), res)
+def _from_wgs(crs, lon, lat):
+    from pyproj import Transformer
+    return Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(lon, lat)
+
+
+def _square_grid(lon, lat, half_km, res):
+    crs = f"EPSG:{utm_epsg(lon, lat)}"
+    x, y = _from_wgs(crs, lon, lat)
+    h = half_km * 1000
+    return Grid.from_bounds(crs, (x - h, y - h, x + h, y + h), res), x, y
 
 
 # ----------------------------------------------------------------------------
-# Flow routing with pysheds
+# Main entry points
 # ----------------------------------------------------------------------------
-def _pysheds_grid(dem, grid):
-    import rasterio
-    from pysheds.grid import Grid as PGrid
-    path = tempfile.mktemp(suffix=".tif")
-    with rasterio.open(path, "w", driver="GTiff", height=dem.shape[0], width=dem.shape[1],
-                       count=1, dtype="float32", crs=grid.crs, transform=grid.transform,
-                       nodata=-9999) as d:
-        d.write(dem.astype("float32"), 1)
-    pg = PGrid.from_raster(path)
-    r = pg.read_raster(path)
-    return pg, r, path
+def trace_outlet(lon, lat, progress=None, start_km=25.0, max_km=150.0, snap_m=1000.0, fine=True,
+                 burn_rivers=True, stream_km2=None):
+    """Trace the catchment draining to (lon, lat). The search square grows by itself."""
+    say = progress or (lambda m: None)
+    half = float(start_km)
+    while True:
+        grid, x, y = _square_grid(lon, lat, half, 90)
+        say(f"Finding the catchment at 90 m in a {2 * half:.0f} km square…")
+        dem, src = fetch_dem(grid)
+        if np.isnan(dem).all():
+            raise TraceError("There is no elevation data around this point.")
+        flw, upa, filled, burned = route(dem, grid, burn_rivers)
+        idx, sx, sy = _snap(upa, grid, x, y, snap_m)
+        mask = flw.basins(idxs=np.array([idx])) > 0
+        edge = _touches_edge(mask)
+        if not edge or half >= max_km:
+            break
+        half = min(half * 2, max_km)
+    if mask.sum() < 4:
+        raise TraceError("The traced catchment is tiny. Move the point onto the river and try again.")
+    res_used, note = 90, ""
+    if fine and not edge:
+        poly = polygonize(mask, grid).geometry.iloc[0]
+        x0, y0, x1, y1 = poly.bounds
+        margin = 3000.0
+        for _ in range(2):
+            bnds = (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
+            g30 = Grid.from_bounds(grid.crs, bnds, 30)
+            if g30.shape[0] * g30.shape[1] > MAX_CELLS:
+                note = "The catchment is too big to re-trace at 30 m on the free server, so the 90 m result is used."
+                break
+            say("Re-tracing at 30 m for a sharp boundary…")
+            d30, src30 = fetch_dem(g30)
+            f30, u30, fl30, b30 = route(d30, g30, burn_rivers)
+            area90 = mask.sum() * grid.cell_area_km2
+            try:
+                i30, sx30, sy30 = _snap(u30, g30, sx, sy, 400.0, target_km2=area90)
+            except TraceError:
+                note = "The 30 m re-trace did not work here, so the 90 m result is used."
+                break
+            m30 = f30.basins(idxs=np.array([i30])) > 0
+            a30 = m30.sum() * g30.cell_area_km2
+            if not (0.7 * area90 <= a30 <= 1.3 * area90):
+                note = f"At 30 m the catchment came out very different ({a30:,.0f} km² instead of {area90:,.0f} km²), so the 90 m result is used."
+                break
+            if _touches_edge(m30):
+                margin *= 3
+                continue
+            grid, dem, src, flw, upa, filled, burned = g30, d30, src30, f30, u30, fl30, b30
+            mask, idx, sx, sy, res_used = m30, i30, sx30, sy30, 30
+            break
+    ct = Catchment()
+    ct.outlet_given = (lon, lat)
+    ct.search_km = half
+    _fill(ct, grid, dem, flw, upa, filled, mask, idx, sx, sy, x, y, burned)
+    ct.boundary = polygonize(mask, grid).to_crs("EPSG:4326")
+    ct.method = (f"Delineated from the outlet with the {src} ({res_used} m cells), using D8 flow directions "
+                 f"after filling sinks (pyflwdir). The outlet was moved {ct.snap_distance_m:,.0f} m onto the main river.")
+    if burned:
+        ct.method += f" The 110 major India-WRIS rivers were burned {BURN_DEPTH_M:.0f} m into the DEM."
+    if edge:
+        ct.warnings.append(f"The catchment still touches the edge of the largest search square ({2 * max_km:.0f} km), "
+                           "so it is cut off. For a basin this big, upload its boundary instead.")
+    if note:
+        ct.warnings.append(note)
+    set_threshold(ct, stream_km2 or auto_threshold(ct.area_km2), progress)
+    return ct
 
 
-def _R(arr, like):
-    """Wrap a numpy array as a pysheds Raster on the same grid as `like`."""
-    from pysheds.sview import Raster
-    return Raster(np.asarray(arr), viewfinder=like.viewfinder)
+def from_polygon(boundary, outlet=None, progress=None, burn_rivers=True, stream_km2=None):
+    """Use an uploaded boundary; route the DEM inside its box."""
+    say = progress or (lambda m: None)
+    c = boundary.geometry.iloc[0].representative_point()
+    crs = f"EPSG:{utm_epsg(c.x, c.y)}"
+    b = boundary.to_crs(crs).total_bounds
+    pad = 3000.0
+    bnds = (b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad)
+    cells30 = (bnds[2] - bnds[0]) * (bnds[3] - bnds[1]) / 900.0
+    res = 30 if cells30 <= MAX_CELLS else (90 if cells30 / 9 <= MAX_CELLS else
+                                          int(math.ceil(math.sqrt((bnds[2] - bnds[0]) * (bnds[3] - bnds[1]) / MAX_CELLS) / 10) * 10))
+    grid = Grid.from_bounds(crs, bnds, res)
+    say(f"Reading the DEM for your boundary at {res} m…")
+    dem, src = fetch_dem(grid)
+    flw, upa, filled, burned = route(dem, grid, burn_rivers)
+    mask = rasterize_mask(boundary, grid) & ~np.isnan(dem)
+    if mask.sum() < 10:
+        raise TraceError("The boundary is smaller than a few DEM cells.")
+    if outlet is not None:
+        x, y = _from_wgs(crs, *outlet)
+        idx, sx, sy = _snap(upa, grid, x, y, 1000.0, valid=mask)
+    else:
+        idx = int(np.argmax(np.where(mask, upa, -1)))
+        r, cc = np.unravel_index(idx, upa.shape)
+        sx, sy = grid.transform * (cc + 0.5, r + 0.5)
+        x, y = sx, sy
+    ct = Catchment()
+    ct.outlet_given = outlet
+    _fill(ct, grid, dem, flw, upa, filled, mask, idx, sx, sy, x, y, burned)
+    ct.boundary = boundary[["geometry"]].assign(Name="Catchment").to_crs("EPSG:4326")
+    ct.method = f"Boundary uploaded by the user; terrain from the {src} at {res} m cells (pyflwdir D8 routing)."
+    if outlet is None:
+        ct.warnings.append("No outlet was given, so the cell with the most flow inside the boundary was used.")
+    drains = flw.basins(idxs=np.array([idx])) > 0
+    share = float((drains & mask).sum() / mask.sum())
+    if share < 0.8:
+        ct.warnings.append(f"Only {100 * share:.0f} % of your boundary drains to the outlet according to the DEM, so the "
+                           "boundary and the DEM do not fully agree. Flow lengths use only the part that drains to the outlet.")
+    set_threshold(ct, stream_km2 or auto_threshold(ct.area_km2), progress)
+    return ct
 
 
-def route_flow(dem, grid):
-    pg, r, path = _pysheds_grid(dem, grid)
-    f = pg.fill_pits(r)
-    f = pg.fill_depressions(f)
-    f = pg.resolve_flats(f)
-    fdir = pg.flowdir(f, dirmap=DIRMAP)
-    acc = pg.accumulation(fdir, dirmap=DIRMAP)
-    return pg, f, fdir, acc
+def _fill(ct, grid, dem, flw, upa, filled, mask, idx, sx, sy, x, y, burned):
+    ct.grid, ct.dem, ct.flw, ct.upa, ct.mask = grid, dem, flw, upa, mask
+    ct.dem_filled = np.where(filled == NODATA, np.nan, filled).astype("float32")
+    ct.fdir = flw.to_array(ftype="d8").astype("int32")
+    ct.acc = (upa / grid.cell_area_km2).astype("float64")
+    ct.outlet_idx = int(idx)
+    ct.outlet = _to_wgs(grid, sx, sy)
+    ct.snap_distance_m = float(math.hypot(sx - x, sy - y))
+    ct.burned = burned
+    # flow distance to the outlet, for cells that drain through it
+    d = flw.stream_distance(unit="m")
+    through = flw.basins(idxs=np.array([idx])) > 0
+    ct.dist = np.where(mask & through, d - d.ravel()[idx], np.nan).astype("float32")
+    # longest flow path and its profile
+    far = int(np.nanargmax(np.where(np.isnan(ct.dist), -1, ct.dist)))
+    paths, _ = flw.path(idxs=np.array([far]))
+    p = np.asarray(paths[0])
+    if idx in p:
+        p = p[: int(np.nonzero(p == idx)[0][0]) + 1]
+    rr, cc = np.unravel_index(p, mask.shape)
+    xs, ys = grid.transform * (cc + 0.5, rr + 0.5)
+    ct.flowpath = pd.DataFrame({"Distance from outlet (km)": ct.dist[rr, cc] / 1000.0,
+                                "Elevation (m)": dem[rr, cc], "x": xs, "y": ys})
 
 
-def flow_distance_to_outlet(fdir, mask, outlet_rc, res, nodes=None):
-    """Distance along the flow path from every catchment cell to the outlet (m).
+# ----------------------------------------------------------------------------
+# Streams and subbasins for a threshold
+# ----------------------------------------------------------------------------
+def auto_threshold(area_km2):
+    """About 1 % of the catchment, between 0.5 and 25 km² (usually 20 to 60 subbasins)."""
+    return nice_threshold(min(max(area_km2 / 100.0, 0.5), 25.0))
 
-    nodes: cells the flow may pass through (defaults to the catchment itself)."""
-    keep = mask
-    mask = mask if nodes is None else (nodes | mask)
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import dijkstra
-    rows, cols = np.nonzero(mask)
-    idx = -np.ones(mask.shape, dtype=np.int64)
-    idx[rows, cols] = np.arange(len(rows))
-    fd = fdir[rows, cols]
-    src, dst, w = [], [], []
-    for code, (dr, dc) in OFFSETS.items():
-        sel = fd == code
-        r2 = rows[sel] + dr
-        c2 = cols[sel] + dc
-        ok = (r2 >= 0) & (r2 < mask.shape[0]) & (c2 >= 0) & (c2 < mask.shape[1])
-        donors = idx[rows[sel][ok], cols[sel][ok]]
-        recv = idx[r2[ok], c2[ok]]
-        good = recv >= 0
-        step = res * (math.sqrt(2) if dr and dc else 1.0)
-        src.append(recv[good]); dst.append(donors[good])
-        w.append(np.full(good.sum(), step))
-    src = np.concatenate(src); dst = np.concatenate(dst); w = np.concatenate(w)
-    n = len(rows)
-    graph = coo_matrix((w, (src, dst)), shape=(n, n)).tocsr()
-    o = idx[outlet_rc]
-    if o < 0:
-        raise RuntimeError("Outlet is outside the catchment mask.")
-    d = dijkstra(graph, directed=True, indices=o)
-    dist = np.full(mask.shape, np.nan, dtype="float32")
-    d[np.isinf(d)] = np.nan
-    dist[rows, cols] = d
-    dist[~keep] = np.nan
-    return dist
+
+def nice_threshold(x):
+    return float(min(NICE, key=lambda v: abs(math.log(v) - math.log(max(x, 0.05)))))
+
+
+def threshold_choices(ct):
+    A = ct.area_km2
+    lo = max(A / 2000.0, 0.1, 20 * ct.grid.cell_area_km2)
+    hi = max(A / 3.0, 0.2)
+    return [float(v) for v in NICE if lo <= v <= hi] or [auto_threshold(A)]
+
+
+def estimate_subbasin_count(ct, thr):
+    """Number of stream segments (= subbasins) a threshold gives: sources plus junctions."""
+    s = ((ct.upa >= thr) & ct.mask).ravel()
+    ids = np.nonzero(s)[0]
+    ds = ct.flw.idxs_ds[ids]
+    ok = (ds != ids) & s[ds]
+    up = np.bincount(ds[ok], minlength=s.size)
+    return int(np.sum(up[ids] == 0) + np.sum(up[ids] >= 2))
+
+
+def set_threshold(ct, thr, progress=None):
+    """Streams, Strahler orders, subbasins and HAND for one stream threshold (remembered)."""
+    thr = float(thr)
+    if thr not in ct.networks:
+        if progress: progress(f"Drawing streams and subbasins for a {thr:g} km² threshold…")
+        ct.networks[thr] = _network(ct, thr)
+    net = ct.networks[thr]
+    ct.stream_threshold_km2 = thr
+    for k, v in net.items():
+        setattr(ct, k, v)
+    return ct
+
+
+def _network(ct, thr):
+    from rasterio.features import shapes
+    from shapely.geometry import LineString
+    import shapely
+    flw, upa, mask, grid = ct.flw, ct.upa, ct.mask, ct.grid
+    H, W = mask.shape
+    smask = (upa >= thr) & mask
+    out = {"note": ""}
+    n_est = estimate_subbasin_count(ct, thr) if smask.sum() >= 2 else 0
+    if n_est > MAX_SUBBASINS:
+        raise TraceError(f"A {thr:g} km² threshold would give about {n_est} subbasins; the most this app makes is "
+                         f"{MAX_SUBBASINS}. Choose a bigger threshold.")
+    feats = flw.streams(mask=smask) if smask.sum() >= 2 else []
+    order = flw.stream_order(type="strahler", mask=smask) if len(feats) else np.zeros(mask.shape, "int16")
+    order = np.where(smask, order, 0).astype("int16")
+    segs = []
+    for f in feats:
+        coords = f["geometry"]["coordinates"]
+        own = coords[:-1] if len(coords) > 1 else coords
+        cells, pts = [], []
+        for xx, yy in own:
+            c, r = (~grid.transform) * (xx, yy)
+            r, c = int(r), int(c)
+            if not (0 <= r < H and 0 <= c < W) or not mask[r, c]:
+                break
+            cells.append(r * W + c)
+            pts.append((xx, yy))
+        if not cells:
+            continue
+        if len(own) == len(pts) and len(coords) > 1:
+            c, r = (~grid.transform) * tuple(coords[-1])
+            if 0 <= int(r) < H and 0 <= int(c) < W and mask[int(r), int(c)]:
+                pts.append(tuple(coords[-1]))
+        segs.append({"outlet": cells[-1], "pts": pts, "order": int(order.ravel()[cells[-1]])})
+    # the reach that runs into the catchment outlet should end at the outlet itself,
+    # otherwise the outlet cell gets a sliver subbasin of its own
+    ids_ds0 = flw.idxs_ds
+    seg_outs = {s["outlet"] for s in segs}
+    if ct.outlet_idx not in seg_outs:
+        for s in segs:
+            if int(ids_ds0[s["outlet"]]) == ct.outlet_idx:
+                s["outlet"] = ct.outlet_idx
+                break
+    outlets = list(dict.fromkeys([s["outlet"] for s in segs] + [ct.outlet_idx]))
+    basin = flw.basins(idxs=np.array(outlets, dtype="int64"))
+    basin = np.where(mask, basin, 0).astype("int32")
+    upa_f = upa.ravel()
+    rank = sorted(range(len(outlets)), key=lambda k: -upa_f[outlets[k]])
+    number = {k + 1: n + 1 for n, k in enumerate(rank)}
+    lut = np.zeros(len(outlets) + 1, dtype="int32")
+    for bid, num in number.items():
+        lut[bid] = num
+    sub = lut[basin]
+    flat = sub.ravel()
+    ids_ds = flw.idxs_ds
+    flows_into = {}
+    for k, ix in enumerate(outlets):
+        ds = int(ids_ds[ix])
+        flows_into[number[k + 1]] = int(flat[ds]) if (ds != ix and 0 <= ds < flat.size) else 0
+    # streams as lines (UTM), tagged with order and subbasin
+    lines, ords, subs_of = [], [], []
+    for s in segs:
+        if len(s["pts"]) >= 2:
+            ln = LineString(s["pts"])
+            if ln.length > 0:
+                lines.append(ln); ords.append(max(1, s["order"])); subs_of.append(int(flat[s["outlet"]]))
+    sl = gpd.GeoDataFrame({"Stream order": ords, "Subbasin": subs_of,
+                           "Length (km)": [round(l.length / 1000, 3) for l in lines]}, geometry=lines, crs=grid.crs)
+    out["stream_lines"] = sl.to_crs("EPSG:4326")
+    out["streams"] = smask
+    out["order"] = order
+    out["sub"] = sub
+    out["n_unassigned"] = int(np.sum(mask & (sub == 0)))
+    # numbers for each subbasin
+    from .terrain import slope_aspect
+    slope_rad, _ = slope_aspect(np.where(np.isnan(ct.dem), np.nanmean(ct.dem), ct.dem), grid.res)
+    nb = len(outlets) + 1
+    cnt = np.bincount(flat, minlength=nb).astype(float)
+
+    def mean_of(a):
+        a = a.astype("float64").ravel()
+        ok = (flat > 0) & np.isfinite(a)
+        return np.bincount(flat[ok], weights=a[ok], minlength=nb) / np.maximum(np.bincount(flat[ok], minlength=nb), 1)
+    z_mean, s_mean = mean_of(ct.dem), mean_of(np.degrees(slope_rad))
+    zf = np.nan_to_num(ct.dem.ravel(), nan=np.nan)
+    zmin = np.full(nb, np.inf); zmax = np.full(nb, -np.inf)
+    okz = np.isfinite(zf) & (flat > 0)
+    np.minimum.at(zmin, flat[okz], zf[okz]); np.maximum.at(zmax, flat[okz], zf[okz])
+    reach_km = {}
+    for ln, sb in zip(lines, subs_of):
+        reach_km[sb] = reach_km.get(sb, 0) + ln.length / 1000
+    rows = []
+    for k, ix in enumerate(outlets):
+        num = number[k + 1]
+        r, c = divmod(ix, W)
+        ox, oy = grid.transform * (c + 0.5, r + 0.5)
+        lon, lat = _to_wgs(grid, ox, oy)
+        L = reach_km.get(num, 0.0)
+        # reach slope: elevation drop along the subbasin's own stream cells
+        sc = smask.ravel() & (flat == num)
+        fz = ct.dem_filled.ravel()[sc]
+        drop = float(np.nanmax(fz) - np.nanmin(fz)) if fz.size else np.nan
+        rows.append({"Subbasin": num, "Flows into subbasin (0 = outlet)": flows_into.get(num, 0),
+                     "Area (km²)": round(cnt[num] * grid.cell_area_km2, 3),
+                     "Upstream area at its outlet (km²)": round(float(upa_f[ix]), 2),
+                     "Mean elevation (m)": round(float(z_mean[num]), 1),
+                     "Minimum elevation (m)": round(float(zmin[num]), 1) if np.isfinite(zmin[num]) else np.nan,
+                     "Maximum elevation (m)": round(float(zmax[num]), 1) if np.isfinite(zmax[num]) else np.nan,
+                     "Mean slope (degrees)": round(float(s_mean[num]), 2),
+                     "Reach length (km)": round(L, 3),
+                     "Reach slope (m/km)": round(drop / L, 3) if L > 0 and np.isfinite(drop) else np.nan,
+                     "Stream order of reach": int(order.ravel()[ix]) if smask.ravel()[ix] else 0,
+                     "Outlet latitude": round(lat, 5), "Outlet longitude": round(lon, 5)})
+    tab = pd.DataFrame(rows).sort_values("Subbasin").reset_index(drop=True)
+    tab = tab[tab["Area (km²)"] > 0].reset_index(drop=True)
+    pieces = {}
+    for geom, v in shapes(sub, mask=sub > 0, transform=grid.transform):
+        pieces.setdefault(int(v), []).append(shape(geom))
+    ids = [i for i in tab["Subbasin"] if i in pieces]
+    geoms = [shapely.union_all(pieces[i]).buffer(0).simplify(grid.res / 2) for i in ids]
+    sb = gpd.GeoDataFrame({"Subbasin": ids}, geometry=geoms, crs=grid.crs).merge(tab, on="Subbasin")
+    out["subbasins"] = sb.to_crs("EPSG:4326")
+    out["sub_table"] = tab
+    # HAND: height above the nearest stream cell it drains to
+    try:
+        h = flw.hand(drain=(upa >= thr), elevtn=np.where(np.isnan(ct.dem_filled), NODATA, ct.dem_filled))
+        out["hand"] = np.where(mask & (h >= 0), h, np.nan).astype("float32")
+    except Exception:  # noqa: BLE001
+        out["hand"] = None
+    return out
 
 
 def step_length(fdir, res):
@@ -275,242 +563,11 @@ def step_length(fdir, res):
     return out
 
 
-def trace_downstream(fdir, start_rc, mask, max_steps=10_000_000):
-    r, c = start_rc
-    path = [(r, c)]
-    for _ in range(max_steps):
-        code = int(fdir[r, c])
-        if code not in OFFSETS:
-            break
-        dr, dc = OFFSETS[code]
-        r2, c2 = r + dr, c + dc
-        if not (0 <= r2 < mask.shape[0] and 0 <= c2 < mask.shape[1]) or not mask[r2, c2]:
-            break
-        r, c = r2, c2
-        path.append((r, c))
-    return path
-
-
-def polygonize(mask, grid, simplify=True):
-    from rasterio.features import shapes
-    geoms = [shape(g) for g, v in shapes(mask.astype("uint8"), mask=mask,
-                                          transform=grid.transform) if v == 1]
-    if not geoms:
-        raise RuntimeError("Could not turn the catchment into a polygon.")
-    geom = max(geoms, key=lambda g: g.area)
-    if simplify:
-        geom = geom.simplify(grid.res * 0.5)
-    from shapely.geometry import Polygon
-    geom = Polygon(geom.exterior)  # drop tiny holes
-    return gpd.GeoDataFrame({"Name": ["Catchment"]}, geometry=[geom], crs=grid.crs)
-
-
-def _xy_to_rc(grid, x, y):
-    t = grid.transform
-    col = int((x - t.c) / t.a)
-    row = int((y - t.f) / t.e)
-    return row, col
-
-
-def _rc_to_xy(grid, r, c):
-    t = grid.transform
-    return t.c + (c + 0.5) * t.a, t.f + (r + 0.5) * t.e
-
-
-def _to_wgs(grid, x, y):
-    from pyproj import Transformer
-    t = Transformer.from_crs(grid.crs, "EPSG:4326", always_xy=True)
-    return t.transform(x, y)
-
-
-def _from_wgs(grid, lon, lat):
-    from pyproj import Transformer
-    t = Transformer.from_crs("EPSG:4326", grid.crs, always_xy=True)
-    return t.transform(lon, lat)
-
-
-# ----------------------------------------------------------------------------
-# Main entry points
-# ----------------------------------------------------------------------------
-def delineate_from_outlet(lon, lat, search_radius_km=30, stream_threshold_km2=1.0,
-                          snap_threshold_km2=None, progress=None, dem_override=None, grid_override=None):
-    """Download a DEM box around the outlet and trace everything that drains to it."""
-    if search_radius_km > MAX_SEARCH_RADIUS_KM:
-        raise ValueError(f"Search radius is capped at {MAX_SEARCH_RADIUS_KM} km on the free server.")
-    ct = Catchment()
-    ct.outlet_given = (lon, lat)
-    ct.stream_threshold_km2 = stream_threshold_km2
-    grid = grid_override or make_grid_around(lon, lat, search_radius_km)
-    if progress: progress("Downloading the DEM (elevation) tiles…")
-    if dem_override is not None:
-        dem, src = dem_override, "Test DEM"
-    else:
-        dem, src = fetch_dem(grid)
-    if progress: progress("Filling sinks and working out flow directions…")
-    pg, filled, fdir, acc = route_flow(dem, grid)
-    fdir_np = np.asarray(fdir).astype("int32")
-    acc_np = np.asarray(acc).astype("float64")
-    snap_km2 = snap_threshold_km2 or max(0.5, stream_threshold_km2 * 0.5)
-    snap_cells = max(20, snap_km2 / grid.cell_area_km2)
-    x, y = _from_wgs(grid, lon, lat)
-    xs, ys = pg.snap_to_mask(_R(acc_np > snap_cells, acc), (x, y))
-    ct.snap_distance_m = float(math.hypot(xs - x, ys - y))
-    if progress: progress("Tracing the catchment upstream of the outlet…")
-    cmask = pg.catchment(x=xs, y=ys, fdir=fdir, dirmap=DIRMAP, xytype="coordinate")
-    mask = np.asarray(cmask).astype(bool)
-    if mask.sum() < 10:
-        raise RuntimeError("The traced catchment is tiny. Try moving the outlet onto the river line.")
-    edge = mask[:3, :].any() or mask[-3:, :].any() or mask[:, :3].any() or mask[:, -3:].any()
-    if edge:
-        ct.warnings.append("The catchment touches the edge of the search box, so it is probably cut off. "
-                           "Increase the search radius (or upload the boundary shapefile).")
-    ct.grid, ct.dem = grid, dem
-    ct.dem_filled = np.asarray(filled).astype("float32")
-    ct.fdir, ct.acc, ct.mask = fdir_np, acc_np, mask
-    ct.outlet = _to_wgs(grid, xs, ys)
-    ct.method = (f"Delineated from the outlet point using the {src} at {grid.res:.0f} m cells "
-                 f"(D8 flow directions after filling sinks).")
-    ct.boundary = polygonize(mask, grid).to_crs("EPSG:4326")
-    _finish_terrain(ct, pg, fdir, filled, progress)
-    ct.dem_source = src
-    return ct
-
-
-def catchment_from_polygon(boundary, outlet=None, stream_threshold_km2=1.0, progress=None,
-                           dem_override=None, grid_override=None):
-    ct = Catchment()
-    ct.stream_threshold_km2 = stream_threshold_km2
-    grid = grid_override or make_grid_for_polygon(boundary)
-    if progress: progress("Downloading the DEM (elevation) tiles…")
-    if dem_override is not None:
-        dem, src = dem_override, "Test DEM"
-    else:
-        dem, src = fetch_dem(grid)
-    if progress: progress("Working out flow directions inside your boundary…")
-    pg, filled, fdir, acc = route_flow(dem, grid)
-    mask = rasterize_mask(boundary, grid)
-    if mask.sum() < 10:
-        raise RuntimeError("The boundary is smaller than a few DEM cells.")
-    fdir_np = np.asarray(fdir).astype("int32")
-    acc_np = np.asarray(acc).astype("float64")
-    # flow collected from inside the boundary only (decides the outlet)
-    try:
-        acc_in = np.asarray(pg.accumulation(fdir, weights=_R(mask.astype("float64"), fdir), dirmap=DIRMAP))
-    except Exception:  # noqa: BLE001
-        acc_in = acc_np
-    ct.acc_in = acc_in
-    if outlet is not None:
-        ct.outlet_given = outlet
-        x, y = _from_wgs(grid, *outlet)
-        r, c = _xy_to_rc(grid, x, y)
-        # snap to the highest-flow cell within about 1 km that lies inside the boundary
-        k = int(max(5, 1000 / grid.res))
-        r0, r1 = max(0, r - k), min(mask.shape[0], r + k + 1)
-        c0, c1 = max(0, c - k), min(mask.shape[1], c + k + 1)
-        win = np.where(mask[r0:r1, c0:c1], acc_in[r0:r1, c0:c1], -1)
-        if win.max() < 0:
-            rr, cc = np.unravel_index(np.argmax(np.where(mask, acc_in, -1)), mask.shape)
-        else:
-            wr, wc = np.unravel_index(np.argmax(win), win.shape)
-            rr, cc = r0 + wr, c0 + wc
-        xs, ys = _rc_to_xy(grid, rr, cc)
-        ct.snap_distance_m = float(math.hypot(xs - x, ys - y))
-        ct.outlet_rc_hint = (rr, cc)
-    else:
-        rr, cc = np.unravel_index(np.argmax(np.where(mask, acc_in, -1)), mask.shape)
-        xs, ys = _rc_to_xy(grid, rr, cc)
-        ct.outlet_rc_hint = (rr, cc)
-        ct.warnings.append("No outlet point was given, so the lowest high-flow cell inside the boundary was used.")
-    ct.grid, ct.dem = grid, dem
-    ct.dem_filled = np.asarray(filled).astype("float32")
-    ct.fdir, ct.acc, ct.mask = fdir_np, acc_np, mask
-    ct.outlet = _to_wgs(grid, xs, ys)
-    ct.boundary = boundary.copy()
-    ct.method = (f"Boundary uploaded by the user; terrain from the {src} at {grid.res:.0f} m cells.")
-    _finish_terrain(ct, pg, fdir, filled, progress)
-    ct.dem_source = src
-    return ct
-
-
-def _finish_terrain(ct, pg, fdir, filled, progress=None):
-    grid = ct.grid
-    if progress: progress("Building the stream network and stream orders…")
-    thr_cells = max(5, ct.stream_threshold_km2 / grid.cell_area_km2)
-    streams = (ct.acc >= thr_cells) & ct.mask
-    if streams.sum() < 3:
-        thr_cells = max(3, np.percentile(ct.acc[ct.mask], 99))
-        streams = (ct.acc >= thr_cells) & ct.mask
-        ct.warnings.append("The stream threshold was too high for this catchment, so it was lowered automatically.")
-        ct.stream_threshold_km2 = float(thr_cells * grid.cell_area_km2)
-    ct.streams = streams
-    try:
-        order = pg.stream_order(fdir, _R(streams, fdir), dirmap=DIRMAP)
-        ct.order = np.where(streams, np.asarray(order), 0).astype("int16")
-    except Exception as e:  # noqa: BLE001
-        ct.order = streams.astype("int16")
-        ct.warnings.append(f"Stream ordering failed ({e}); all streams set to order 1.")
-    # vector stream lines
-    try:
-        net = pg.extract_river_network(fdir, _R(streams, fdir), dirmap=DIRMAP)
-        feats = net["features"] if isinstance(net, dict) else net.features
-        geoms = [shape(f["geometry"]) for f in feats]
-        lines = gpd.GeoDataFrame(geometry=geoms, crs=grid.crs)
-        lines = lines[lines.length > 0]
-        so = []
-        for g in lines.geometry:
-            mid = g.interpolate(0.5, normalized=True)
-            r, c = _xy_to_rc(grid, mid.x, mid.y)
-            r = min(max(r, 0), grid.shape[0] - 1); c = min(max(c, 0), grid.shape[1] - 1)
-            so.append(int(ct.order[r, c]) if ct.order[r, c] > 0 else 1)
-        lines["Stream order"] = so
-        ct.stream_lines = lines.to_crs("EPSG:4326")
-    except Exception as e:  # noqa: BLE001
-        ct.stream_lines = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
-        ct.warnings.append(f"Could not draw stream lines ({e}).")
-    if progress: progress("Measuring flow lengths to the outlet…")
-    hint = getattr(ct, "outlet_rc_hint", None)
-    if hint is not None and ct.mask[hint]:
-        orc = tuple(int(v) for v in hint)
-    else:
-        # the true outlet is the catchment cell with the largest upstream area
-        orc = np.unravel_index(np.argmax(np.where(ct.mask, ct.acc, -1)), ct.mask.shape)
-    ct.outlet = _to_wgs(grid, *_rc_to_xy(grid, *orc))
-    ct.outlet_rc = orc
-    acc_in = getattr(ct, "acc_in", None)
-    nodes = (acc_in > 0) if acc_in is not None else None
-    ct.dist = flow_distance_to_outlet(ct.fdir, ct.mask, orc, grid.res, nodes)
-    reach = float(np.mean(~np.isnan(ct.dist[ct.mask])))
-    if reach < 0.8:
-        ct.warnings.append(f"Only {100 * reach:.0f} % of the boundary drains to the outlet according to the DEM, so the "
-                           "boundary and the DEM do not fully agree (or the outlet is not at the lowest point). Flow "
-                           "lengths use only the part that drains to the outlet.")
-    # longest flow path and its profile
-    far = np.unravel_index(np.nanargmax(np.where(ct.mask, ct.dist, -1)), ct.mask.shape)
-    path = trace_downstream(ct.fdir, far, ct.mask if nodes is None else (nodes | ct.mask))
-    # stop at the outlet
-    if orc in [tuple(map(int, p)) for p in path]:
-        path = path[:[tuple(map(int, p)) for p in path].index(orc) + 1]
-    rows = np.array([p[0] for p in path]); cols = np.array([p[1] for p in path])
-    d = np.cumsum(np.r_[0, np.hypot(np.diff(rows), np.diff(cols)) * grid.res])
-    d = d.max() - d
-    xy = [_rc_to_xy(grid, r, c) for r, c in path]
-    ct.flowpath = pd.DataFrame({
-        "Distance from outlet (km)": d / 1000.0,
-        "Elevation (m)": ct.dem_filled[rows, cols],
-        "x": [p[0] for p in xy], "y": [p[1] for p in xy]})
-    if progress: progress("Computing height above nearest drainage (HAND)…")
-    try:
-        hand = pg.compute_hand(fdir, filled, _R((ct.acc >= thr_cells), fdir), dirmap=DIRMAP)
-        h = np.asarray(hand).astype("float32")
-        h[~ct.mask] = np.nan
-        h[h < 0] = np.nan
-        ct.hand = h
-    except Exception as e:  # noqa: BLE001
-        ct.hand = None
-        ct.warnings.append(f"HAND could not be computed ({e}).")
-
-
-def catchment_layers(ct):
-    """Small GeoDataFrames for the web map."""
-    out = gpd.GeoDataFrame({"Name": ["Outlet"]}, geometry=[Point(*ct.outlet)], crs="EPSG:4326")
-    return {"Outlet": out}
+def subbasin_outlet_points(ct):
+    """Bottom point of every subbasin, as a QSWAT inlets/outlets layout (ID, INLET, RES, PTSOURCE)."""
+    t = ct.sub_table
+    pts = [Point(lo, la) for lo, la in zip(t["Outlet longitude"], t["Outlet latitude"])]
+    return gpd.GeoDataFrame({"ID": t["Subbasin"].astype("int32").values,
+                             "INLET": np.zeros(len(t), "int32"), "RES": np.zeros(len(t), "int32"),
+                             "PTSOURCE": np.zeros(len(t), "int32"),
+                             "Name": [f"Subbasin {i}" for i in t["Subbasin"]]}, geometry=pts, crs="EPSG:4326")

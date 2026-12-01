@@ -30,7 +30,7 @@ def run(ct):
     r = ModuleResult("Terrain and shape")
     g, m = ct.grid, ct.mask
     res = g.res
-    dem = ct.dem_filled.astype("float64")
+    dem = ct.dem.astype("float64")  # raw DEM (not burned or filled) for elevation statistics
     z = dem[m]
     A = ct.area_km2
     bnd = ct.boundary.to_crs(g.crs).geometry.iloc[0]

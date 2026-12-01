@@ -240,8 +240,8 @@ def run(ct, met=None, lc=None, soil=None, flow=None, progress=None):
         ax.legend(fontsize=8, frameon=False); ax.grid(alpha=0.3)
         r.fig("Streamflow and baseflow", fig)
     else:
-        r.notes.append("Upload a daily streamflow file (Date, Discharge in m³/s) at Step 2 to add flow duration, "
-                       "baseflow, recession and flood frequency analysis. CWC data can be requested on India-WRIS.")
+        r.notes.append("Upload a daily streamflow file (Date, Discharge in m³/s) in Step 3 to add flow duration, "
+                       "baseflow, recession and flood frequency analysis (CWC flow data can be requested on India-WRIS).")
     r.notes.append("Actual ET is MODIS MOD16A3GF (500 m, 2001 onward). Rainfall minus ET is the water left for "
                    "streamflow, groundwater recharge and storage change. GRACE groundwater storage is not included "
                    "(see the Limits tab).")

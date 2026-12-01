@@ -21,10 +21,11 @@ def lulc_grid(ct):
 
 
 def fetch_worldcover(grid, year=2021):
-    items = stac_search("esa-worldcover", grid.bounds_wgs84(), datetime=f"{year}-01-01/{year}-12-31")
-    if not items:
-        items = stac_search("esa-worldcover", grid.bounds_wgs84())
-    return mosaic_collection("esa-worldcover", "map", grid, resampling="mode", items=items)
+    """ESA WorldCover from its free AWS copy (most common class in each cell)."""
+    from .dem import build_worldcover
+    a = build_worldcover(grid, year)
+    a[a == 0] = np.nan
+    return a
 
 
 def fetch_iolulc(grid, year):
@@ -89,7 +90,8 @@ def run_landcover(ct, progress=None, io_years=None):
     r.extra["lulc_mask"] = m
 
     # change over time with the Esri / Impact Observatory annual maps
-    io_years = io_years or list(range(2017, 2025))
+    if io_years is None:
+        io_years = list(range(2017, 2025))
     series = {}
     maps = {}
     for y in io_years:
@@ -135,8 +137,10 @@ def run_landcover(ct, progress=None, io_years=None):
         crops_series = ts["Crops"] if "Crops" in ts else None
         r.extra["crop_series"] = crops_series
         r.extra["io_latest"] = a1
-    else:
+    elif io_years:
         r.errors.append("The Esri annual land cover maps could not be read, so change over time is not shown.")
+    else:
+        r.notes.append("Land cover change since 2017 (Esri 10 m maps) is part of the Full report.")
     r.notes.append("ESA WorldCover and the Esri (Impact Observatory) maps use different methods and class lists, "
                    "so compare years within one product, not across products.")
     return r
@@ -246,7 +250,7 @@ def run_crops(ct, lc_result=None, start_year=2021, end_year=2023, progress=None,
                                                                "Cropland: rain-fed vs likely irrigated (estimate)",
                                                                classes=[(1, "Mainly rain-fed (kharif only)", "#fdd49e"),
                                                                         (2, "Likely irrigated (green in dry season)", "#0868ac")],
-                                                               streams=(water_layers or {}).get("Canals")))
+                                                               streams=(water_layers or {}).get("Canals (OSM)")))
             r.tables["Season-wise cropped area (estimated)"] = pd.DataFrame([
                 {"Season": k, "Mean cropped area (km²)": round(float(np.mean([np.sum(h & cropland) for h in v])) * ca, 2)}
                 for k, v in season_hits.items() if v])

@@ -77,28 +77,6 @@ def power_catchment(poly, start, end, progress=None, max_cells=16):
 
 
 # ----------------------------------------------------------------------------
-# IMD gridded data through imdlib
-# ----------------------------------------------------------------------------
-def imd_catchment(poly, var, start, end, progress=None):
-    import imdlib
-    step = 0.25 if var == "rain" else 1.0
-    d = tempfile.mkdtemp()
-    if progress: progress(f"Downloading IMD {var} files {start}–{end} (about 25 MB per year for rainfall)…")
-    data = imdlib.get_data(var, start, end, fn_format="yearwise", file_dir=d)
-    da = data.get_xarray()
-    if hasattr(da, "data_vars"):
-        da = da[list(da.data_vars)[0]]
-    da = da.where(da > -998)
-    lons, lats = da["lon"].values, da["lat"].values
-    w = cell_weights(poly, lons, lats, step)
-    series = None
-    for _, row in w.iterrows():
-        s = da.sel(lon=row.lon, lat=row.lat, method="nearest").to_series() * row.w
-        series = s if series is None else series.add(s, fill_value=0)
-    series.index = pd.to_datetime(series.index)
-    return series, len(w)
-
-
 # ----------------------------------------------------------------------------
 # Evapotranspiration
 # ----------------------------------------------------------------------------
@@ -137,31 +115,45 @@ def pet_penman_monteith(tmax, tmin, rh, u2, rs, ra, elev):
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
-def get_daily(ct, start, end, rain_source="NASA POWER", progress=None, elev=None):
-    """Build one daily table for the catchment."""
+def get_daily(ct, start, end, progress=None, elev=None, power_cells=1, subbasins=True):
+    """One daily table for the catchment: IMD rainfall and temperature (area-weighted), NASA POWER
+    humidity, wind and sunshine, and two PET estimates. Also IMD rainfall for every subbasin."""
+    from . import weather as W
+    say = progress or (lambda m: None)
     poly = ct.boundary.geometry.iloc[0]
     info = {}
-    power, n = power_catchment(poly, start, end, progress)
+    say("NASA POWER: humidity, wind and sunshine…")
+    power, n = power_catchment(poly, start, end, progress, max_cells=power_cells)
     info["power_cells"] = n
     df = power.copy()
-    df["Rainfall source"] = "NASA POWER"
-    if rain_source.startswith("IMD"):
-        try:
-            rain, nc = imd_catchment(poly, "rain", start, end, progress)
-            df["Rainfall (mm)"] = rain.reindex(df.index)
-            df["Rainfall source"] = "IMD 0.25°"
-            info["imd_rain_cells"] = nc
-            try:
-                tmax, _ = imd_catchment(poly, "tmax", start, end, progress)
-                tmin, _ = imd_catchment(poly, "tmin", start, end, progress)
-                df["Maximum temperature (°C)"] = tmax.reindex(df.index).fillna(df["Maximum temperature (°C)"])
-                df["Minimum temperature (°C)"] = tmin.reindex(df.index).fillna(df["Minimum temperature (°C)"])
-                df["Mean temperature (°C)"] = (df["Maximum temperature (°C)"] + df["Minimum temperature (°C)"]) / 2
-                info["imd_temp"] = True
-            except Exception as e:  # noqa: BLE001
-                info["imd_temp_error"] = str(e)[:150]
-        except Exception as e:  # noqa: BLE001
-            info["imd_error"] = str(e)[:200]
+    df["Rainfall source"] = "NASA POWER (IMD not available)"
+    places = {"Catchment": poly}
+    if subbasins and getattr(ct, "subbasins", None) is not None and len(ct.subbasins):
+        for _, row in ct.subbasins.iterrows():
+            places[f"Subbasin {int(row['Subbasin'])}"] = row.geometry
+    try:
+        rain, cells, probs = W.imd_series(places, "rain", start, end, say)
+        df["Rainfall (mm)"] = rain["Catchment"].reindex(df.index).fillna(df["Rainfall (mm)"]) \
+            if rain["Catchment"].notna().any() else df["Rainfall (mm)"]
+        df["Rainfall source"] = "IMD 0.25° gridded"
+        info["imd_cells"] = W.cell_table(cells)
+        info["imd_cells_raw"] = cells
+        info["sub_rain"] = rain.drop(columns=["Catchment"]) if len(places) > 1 else None
+        info["imd_problems"] = probs
+        gaps = int(rain["Catchment"].reindex(df.index).isna().sum())
+        if gaps:
+            info["imd_gap_days"] = gaps
+    except Exception as e:  # noqa: BLE001
+        info["imd_error"] = str(e)[:220]
+    try:
+        tx, _, _ = W.imd_series({"Catchment": poly}, "tmax", start, end, say)
+        tn, _, _ = W.imd_series({"Catchment": poly}, "tmin", start, end, say)
+        df["Maximum temperature (°C)"] = tx["Catchment"].reindex(df.index).fillna(df["Maximum temperature (°C)"])
+        df["Minimum temperature (°C)"] = tn["Catchment"].reindex(df.index).fillna(df["Minimum temperature (°C)"])
+        df["Mean temperature (°C)"] = (df["Maximum temperature (°C)"] + df["Minimum temperature (°C)"]) / 2
+        info["imd_temp"] = True
+    except Exception as e:  # noqa: BLE001
+        info["imd_temp_error"] = str(e)[:150]
     lat = poly.centroid.y
     doy = df.index.dayofyear.values
     ra = extraterrestrial_radiation(lat, doy)
@@ -331,9 +323,61 @@ def run(ct, daily, info=None):
 
     r.tables["Daily data"] = d.reset_index().round(3)
     if "imd_error" in info:
-        r.errors.append("IMD download failed, so NASA POWER rainfall was used instead: " + info["imd_error"])
-    r.notes.append(f"Temperature, humidity, wind and sunshine come from NASA POWER ({info.get('power_cells', 1)} grid cell(s) of 0.5°, "
-                   "area-weighted). PET uses the FAO-56 Penman-Monteith and Hargreaves methods.")
+        r.errors.append("IMD rainfall could not be downloaded, so NASA POWER rainfall was used instead: " + info["imd_error"])
+    if info.get("imd_problems"):
+        r.errors.append("Some IMD years were missing: " + "; ".join(info["imd_problems"][:3]))
+    if info.get("imd_temp"):
+        r.notes.append("Rainfall is IMD 0.25° and temperature IMD 1° gridded data, area-weighted over the catchment. "
+                       f"Humidity, wind and sunshine come from NASA POWER ({info.get('power_cells', 1)} cell(s) of 0.5°). "
+                       "PET uses the FAO-56 Penman-Monteith and Hargreaves methods.")
+    else:
+        r.notes.append("Temperature, humidity, wind and sunshine come from NASA POWER (IMD temperature was not available). "
+                       "PET uses the FAO-56 Penman-Monteith and Hargreaves methods.")
+    # IMD cells over the catchment
+    if info.get("imd_cells") is not None:
+        r.tables["IMD rainfall cells used (0.25°)"] = info["imd_cells"]
+        r.metric("IMD rainfall cells used", len(info["imd_cells"]), "0.25° cells, area-weighted")
+        try:
+            from shapely.geometry import box as _box
+            import geopandas as gpd
+            c = info["imd_cells_raw"]
+            fig, ax = plt.subplots(figsize=(6.2, 5.4))
+            boxes = gpd.GeoDataFrame({"Weight": c["Weight"].values},
+                                     geometry=[_box(lo - 0.125, la - 0.125, lo + 0.125, la + 0.125)
+                                               for lo, la in zip(c["Longitude"], c["Latitude"])], crs="EPSG:4326")
+            boxes.plot(ax=ax, column="Weight", cmap="Blues", edgecolor="#555555", linewidth=0.6, legend=True,
+                       legend_kwds={"label": "Weight (share of catchment)", "shrink": 0.7})
+            ct.boundary.boundary.plot(ax=ax, color="#d7301f", linewidth=1.4)
+            for lo, la, wv in zip(c["Longitude"], c["Latitude"], c["Weight"]):
+                ax.text(lo, la, f"{wv:.2f}", ha="center", va="center", fontsize=7)
+            ax.set_xlabel("Longitude (°E)"); ax.set_ylabel("Latitude (°N)")
+            ax.set_title("IMD 0.25° rainfall cells and their weights")
+            r.fig("IMD grid over the catchment", fig)
+        except Exception as e:  # noqa: BLE001
+            r.errors.append(f"IMD grid map skipped: {e}")
+    # rainfall by subbasin
+    sr = info.get("sub_rain")
+    if sr is not None and len(sr.columns):
+        sr = sr[sr.index.year.isin(full)]
+        yearly = sr.groupby(sr.index.year).sum(min_count=330).mean()
+        mons = sr[sr.index.month.isin([6, 7, 8, 9])]
+        msum = mons.groupby(mons.index.year).sum().mean()
+        tab = pd.DataFrame({"Subbasin": [int(c.split()[-1]) for c in yearly.index],
+                            "Mean yearly rainfall (mm)": yearly.values.round(1),
+                            "Monsoon share (%)": (100 * msum.reindex(yearly.index).values / yearly.values).round(1)})
+        tab = tab.sort_values("Subbasin")
+        r.tables["Rainfall by subbasin (IMD)"] = tab.reset_index(drop=True)
+        r.extra["sub_rain"] = sr
+        try:
+            sb = ct.subbasins.merge(tab, on="Subbasin")
+            fig, ax = plt.subplots(figsize=(6.4, 5.6))
+            sb.to_crs(ct.grid.crs).plot(ax=ax, column="Mean yearly rainfall (mm)", cmap="YlGnBu", legend=True,
+                                        edgecolor="white", linewidth=0.4,
+                                        legend_kwds={"label": "Mean yearly rainfall (mm)", "shrink": 0.7})
+            ax.set_axis_off(); ax.set_title("Mean yearly rainfall of each subbasin (IMD)")
+            r.fig("Rainfall by subbasin", fig)
+        except Exception as e:  # noqa: BLE001
+            r.errors.append(f"Subbasin rainfall map skipped: {e}")
     r.notes.append("Rainy day follows the IMD definition (2.5 mm or more). Extreme indices follow the ETCCDI list. "
                    "Trends use the Mann-Kendall test at the 5 % level with Sen's slope.")
     r.extra.update(dict(mean_P=meanP, mean_PET=pet, AI=AI, ai_class=ai_class, monsoon_share=monsoon_share,

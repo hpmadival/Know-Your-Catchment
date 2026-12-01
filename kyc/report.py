@@ -10,14 +10,16 @@ import numpy as np
 import pandas as pd
 
 DATA_CITATIONS = {
-    "Terrain and shape": ["Copernicus GLO-30 DEM, European Space Agency (2021), via Microsoft Planetary Computer.",
-                          "Bartos, M. (2020). pysheds: simple and fast watershed delineation in Python."],
+    "Terrain and shape": ["Copernicus GLO-30 and GLO-90 DEM, European Space Agency (2021), read from the free copy on AWS (Registry of Open Data).",
+                          "Eilander, D. et al. (2021). A hydrography upscaling method for scale-invariant parametrization of "
+                          "distributed hydrological models. HESS 25, 5287–5313 (pyflwdir).",
+                          ],
     "Meteorology": ["Pai, D.S. et al. (2014). Development of a new high spatial resolution (0.25° × 0.25°) long period daily "
                     "gridded rainfall data set over India. Mausam 65(1), 1–18.",
                     "Srivastava, A.K. et al. (2009). Development of a high resolution daily gridded temperature data set "
                     "(1969–2005) for the Indian region. Atmospheric Science Letters 10, 249–254.",
                     "NASA POWER Project, NASA Langley Research Center (power.larc.nasa.gov).",
-                    "Nandi, S. and Reddy, M.J. (2020). imdlib: a Python library for IMD gridded data.",
+                    "IMD gridded data read with the IMD Data Puller engine (Madival, H.P.), based on the file format used by imdlib (Nandi and Reddy).",
                     "Allen, R.G. et al. (1998). Crop evapotranspiration, FAO Irrigation and Drainage Paper 56."],
     "Hydrology and water balance": ["Running, S., Mu, Q., Zhao, M. (2021). MODIS/Terra Net Evapotranspiration Gap-Filled "
                                     "Yearly L4 Global 500 m (MOD16A3GF v061). NASA LP DAAC.",
@@ -32,7 +34,9 @@ DATA_CITATIONS = {
                             "Singh, G., Babu, R., Narain, P., Bhushan, L.S., Abrol, I.P. (1992). Soil erosion rates in India. "
                             "Journal of Soil and Water Conservation 47(1), 97–99.",
                             "Nobre, A.D. et al. (2011). Height Above the Nearest Drainage. Journal of Hydrology 404, 13–29."],
-    "Dams, reservoirs and irrigation": ["OpenStreetMap contributors (2024). Data available under the Open Database License.",
+    "Subbasins and streams": ["Arnold, J.G. et al. (2012). SWAT: model use, calibration, and validation. Trans. ASABE 55(4), 1491–1508 (subbasin and reach definition)."],
+    "Dams, reservoirs and irrigation": ["Central Water Commission. National Register of Large Dams (NRLD).",
+                                        "OpenStreetMap contributors. Data available under the Open Database License (ODbL).",
                                         "Pekel, J.-F. et al. (2016). High-resolution mapping of global surface water and its "
                                         "long-term changes. Nature 540, 418–422."],
     "Context": ["Runfola, D. et al. (2020). geoBoundaries: a global database of political administrative boundaries. PLoS ONE.",
@@ -75,10 +79,7 @@ def study_area_paragraph(ct, res):
         st = ctx.extra.get("states", [])
         loc = f" It spreads over {len(d)} district{'s' if len(d) > 1 else ''} ({', '.join(d[:4])}{' and others' if len(d) > 4 else ''})"
         loc += f" in {', '.join(st[:3])}." if st else "."
-    gauge = ""
-    if ct.gauge:
-        gauge = f" up to the Central Water Commission gauging site at {ct.gauge.get('Station name', '')}"
-    s.append(f"{name} drains an area of {ct.area_km2:,.1f} km²{gauge}, with its outlet at {lat:.4f}° N, {lon:.4f}° E.{loc}")
+    s.append(f"{name} drains an area of {ct.area_km2:,.1f} km², with its outlet at {lat:.4f}° N, {lon:.4f}° E.{loc}")
     if t:
         e = t.extra
         s.append(f"Elevation ranges from {e['min_elev']:.0f} m to {e['max_elev']:.0f} m above mean sea level "
@@ -113,6 +114,23 @@ def study_area_paragraph(ct, res):
             top = hs.sort_values("Share of catchment (%)", ascending=False).iloc[0]
             line += f", and hydrologic soil group {top['Hydrologic soil group'].split(' ')[0]} covers {top['Share of catchment (%)']:.0f} % of the area"
         s.append(line + ".")
+    sbm = res.get("Subbasins and streams")
+    if sbm and sbm.extra.get("n_sub"):
+        s.append(f"With a stream threshold of {ct.stream_threshold_km2:g} km², the catchment divides into "
+                 f"{sbm.extra['n_sub']} subbasins.")
+    wm = res.get("Dams, reservoirs and irrigation")
+    if wm:
+        bits = []
+        if wm.metrics.get("Large dams (NRLD)", (0,))[0]:
+            n = wm.metrics['Large dams (NRLD)'][0]
+            bits.append(f"{n} large dam{'s' if n != 1 else ''} listed in the National Register of Large Dams")
+        if "Reservoirs" in wm.metrics:
+            n = wm.metrics['Reservoirs'][0]
+            bits.append(f"{n} reservoir{'s' if n != 1 else ''} mapped in OpenStreetMap")
+        if wm.metrics.get("Canal length", (0,))[0]:
+            bits.append(f"{wm.metrics['Canal length'][0]:,.0f} km of mapped canals")
+        if bits:
+            s.append("The catchment contains " + ", ".join(bits[:-1]) + (" and " if len(bits) > 1 else "") + bits[-1] + ".")
     if hy and "cn_mean" in hy.extra:
         s.append(f"The area-weighted SCS curve number for normal wetness is {hy.extra['cn_mean']:.0f}.")
     if er and "Mean soil loss (RUSLE)" in er.metrics:
@@ -185,16 +203,41 @@ def gis_zip(ct, res):
     from shapely.geometry import Point
     gpd.GeoDataFrame({"Name": ["Outlet"]}, geometry=[Point(*ct.outlet)], crs="EPSG:4326").to_file(
         os.path.join(tmp, "outlet.geojson"), driver="GeoJSON"); files.append("outlet.geojson")
+    # QSWAT / QSWAT+ / ArcSWAT inlets-outlets layout: ID, INLET (0 = outlet), RES (0), PTSOURCE (0), in UTM
+    import numpy as _np
+    gpd.GeoDataFrame({"ID": _np.array([1], "int32"), "INLET": _np.array([0], "int32"), "RES": _np.array([0], "int32"),
+                      "PTSOURCE": _np.array([0], "int32"), "Name": ["Outlet"]},
+                     geometry=[Point(*ct.outlet)], crs="EPSG:4326").to_crs(ct.grid.crs).to_file(
+        os.path.join(shp_dir, "outlet.shp"))
+    if getattr(ct, "sub_table", None) is not None and len(ct.sub_table):
+        from .catchment import subbasin_outlet_points
+        subbasin_outlet_points(ct).to_crs(ct.grid.crs).to_file(os.path.join(shp_dir, "subbasin_outlets.shp"))
     if ct.stream_lines is not None and len(ct.stream_lines):
         ct.stream_lines.to_file(os.path.join(tmp, "streams.geojson"), driver="GeoJSON"); files.append("streams.geojson")
-        ct.stream_lines.rename(columns={"Stream order": "order"}).to_file(os.path.join(shp_dir, "streams.shp"))
-    w = res.get("Dams, reservoirs and irrigation")
-    if w is not None:
+        ct.stream_lines.rename(columns={"Stream order": "Order", "Length (km)": "LengthKm"}).to_file(
+            os.path.join(shp_dir, "streams.shp"))
+    sb = getattr(ct, "subbasins", None)
+    if sb is not None and len(sb):
+        sb2 = sb.copy()
+        sb2.to_file(os.path.join(tmp, "subbasins.geojson"), driver="GeoJSON"); files.append("subbasins.geojson")
+        short = sb2[["Subbasin", "Flows into subbasin (0 = outlet)", "Area (km²)", "Mean elevation (m)", "Mean slope (degrees)",
+                     "Reach length (km)", "geometry"]].copy()
+        short.columns = ["Subbasin", "FlowsInto", "AreaKm2", "MeanElev", "MeanSlope", "ReachKm", "geometry"]
+        short.to_file(os.path.join(shp_dir, "subbasins.shp"))
+        ct.sub_table.to_csv(os.path.join(tmp, "subbasin table.csv"), index=False); files.append("subbasin table.csv")
+    for modname in ("Dams, reservoirs and irrigation", "Your own layers"):
+        w = res.get(modname)
+        if w is None:
+            continue
         for k, g in w.layers.items():
             if g is not None and len(g):
                 fn = k.lower().replace(" ", "-").replace("(", "").replace(")", "") + ".geojson"
-                g[[c for c in g.columns if c in ("Type", "Name", "geometry") or c == "geometry"]].to_file(
-                    os.path.join(tmp, fn), driver="GeoJSON"); files.append(fn)
+                g2 = g.copy()
+                g2 = g2.loc[:, ~g2.columns.duplicated()]
+                for c in g2.columns:
+                    if c != "geometry" and not pd.api.types.is_numeric_dtype(g2[c]):
+                        g2[c] = g2[c].astype(str)
+                g2.to_file(os.path.join(tmp, fn), driver="GeoJSON"); files.append(fn)
 
     def wr(name, arr, dtype="float32"):
         p = os.path.join(tmp, name)
@@ -208,15 +251,21 @@ def gis_zip(ct, res):
     wr("stream order.tif", ct.order.astype("float32"))
     if ct.hand is not None:
         wr("height above nearest drainage.tif", ct.hand)
+    if getattr(ct, "sub", None) is not None:
+        wr("subbasins.tif", ct.sub.astype("float32"))
+    wr("flow direction d8.tif", ct.fdir.astype("float32"))
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for f in files:
             z.write(os.path.join(tmp, f), f)
         for f in os.listdir(shp_dir):
             z.write(os.path.join(shp_dir, f), "shapefile/" + f)
-        z.writestr("README.txt", "Rasters are in " + str(ct.grid.crs) + " (UTM) at " + f"{ct.grid.res:.0f}" +
-                   " m cells. Vector files are in latitude/longitude (EPSG:4326). Shapefile field names are short "
-                   "because the shapefile format limits them to 10 characters.")
+        z.writestr("README.txt", "Rasters and the shapefile folder are in " + str(ct.grid.crs) + " (UTM), rasters at "
+                   + f"{ct.grid.res:.0f}" + " m cells. GeoJSON files are in latitude/longitude (EPSG:4326).\r\n"
+                   "shapefile/outlet.shp and shapefile/subbasin_outlets.shp use the QSWAT / QSWAT+ / ArcSWAT "
+                   "inlets-outlets fields: ID, INLET (0 = outlet), RES (0) and PTSOURCE (0).\r\n"
+                   "flow direction d8.tif uses 1 E, 2 SE, 4 S, 8 SW, 16 W, 32 NW, 64 N, 128 NE.\r\n"
+                   "Shapefile field names are short because the format allows only 10 characters.")
     return out.getvalue()
 
 
