@@ -58,6 +58,9 @@ from kyc import imd_tools as T  # noqa: E402
 from kyc.common import ModuleResult, safe_run  # noqa: E402
 from kyc.limits import LIMITS  # noqa: E402
 from kyc.tracker import Tracker, took  # noqa: E402
+from kyc.jobs import heavy, heavy_job  # noqa: E402
+
+QUEUED = "Another visitor's job is running on the server. Yours starts automatically as soon as it finishes…"
 
 VERSION = "2026-12-01b · Part 1 (theme fix, auto-reload after updates)"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -442,8 +445,11 @@ def area_section():
         label = "🌊 Delineate the catchment" if mode != "boundary" else "🌊 Use this boundary"
         if st.button(label, type="primary", width="stretch", disabled=not ready):
             box = st.empty()
-            trk = Tracker([("trace", "Delineating", 45 if mode != "boundary" else 30)], box)
+            qbox = st.empty()
             try:
+              with heavy_job(lambda: qbox.info(QUEUED)):
+                qbox.empty()
+                trk = Tracker([("trace", "Delineating", 45 if mode != "boundary" else 30)], box)
                 if mode == "boundary":
                     new = C.from_polygon(ss.boundary_gdf, ss.outlet_pt, progress=trk.text("trace"), burn_rivers=burn)
                 else:
@@ -451,6 +457,9 @@ def area_section():
                                          max_km=max_km / 2, snap_m=float(snap_m), fine=fine, burn_rivers=burn)
                 new.name = ss.kyc_name or "My catchment"
                 total, _ = trk.done()
+                ss.ct = None
+                import gc
+                gc.collect()
                 ss.ct = new
                 reset_results()
                 ss.trace_msg = ("warning" if new.warnings else "success",
@@ -501,7 +510,7 @@ def area_section():
     c1, c2 = st.columns([3, 1])
     from kyc import report
     c1.download_button(f"⬇️ Download the delineation ({len(ct.sub_table)} subbasins): QSWAT-ready shapefiles, GeoTIFF "
-                       "grids, tables and GeoJSON", lambda: report.gis_zip(ct, {}), file_name=f"{ct.name} delineation.zip",
+                       "grids, tables and GeoJSON", heavy(lambda: report.gis_zip(ct, {})), file_name=f"{ct.name} delineation.zip",
                        mime="application/zip", width="stretch", type="primary", key=f"dl_delin_{ct.stream_threshold_km2}")
     if c2.button("Start again with a new outlet", width="stretch"):
         ss.ct, ss.outlet_pt, ss.boundary_gdf = None, None, None
@@ -577,46 +586,53 @@ if ct is not None:
         steps = [m for m in order if m in need]
         wmul = (y1 - y0 + 1) / 10
         box = st.empty()
+        qbox = st.empty()
+        job = heavy_job(lambda: qbox.info(QUEUED))
+        job.__enter__()
+        qbox.empty()
         trk = Tracker([(m, m, WEIGHTS[m] * (wmul if m == "Meteorology" else 1)) for m in steps], box)
-        res = {}
-        for mod in steps:
-            say = trk.text(mod)
-            say("starting")
-            h = ModuleResult(mod)
-            if mod == "Terrain and shape":
-                r = safe_run(h, mod, terrain.run, ct)
-            elif mod == "Subbasins and streams":
-                r = safe_run(h, mod, subbasins.run, ct)
-            elif mod == "Meteorology":
-                tr = res.get("Terrain and shape")
+        try:
+            res = {}
+            for mod in steps:
+                say = trk.text(mod)
+                say("starting")
+                h = ModuleResult(mod)
+                if mod == "Terrain and shape":
+                    r = safe_run(h, mod, terrain.run, ct)
+                elif mod == "Subbasins and streams":
+                    r = safe_run(h, mod, subbasins.run, ct)
+                elif mod == "Meteorology":
+                    tr = res.get("Terrain and shape")
 
-                def _met():
-                    daily, info = meteo.get_daily(ct, y0, y1, progress=say, elev=tr.extra.get("mean_elev") if tr else None,
-                                                  power_cells=4 if full else 1)
-                    return meteo.run(ct, daily, info)
-                r = safe_run(h, mod, _met)
-            elif mod == "Land use and land cover":
-                r = safe_run(h, mod, landcover.run_landcover, ct, progress=say, io_years=None if full else [])
-            elif mod == "Dams, reservoirs and irrigation":
-                r = safe_run(h, mod, water.run, ct, progress=say)
-            elif mod == "Crops and irrigation":
-                wl = res.get("Dams, reservoirs and irrigation")
-                r = safe_run(h, mod, landcover.run_crops, ct, res.get("Land use and land cover"), nd0, nd1,
-                             progress=say, water_layers=wl.layers if wl else None)
-            elif mod == "Soil":
-                r = safe_run(h, mod, soil.run, ct, progress=say)
-            elif mod == "Hydrology and water balance":
-                r = safe_run(h, mod, hydro.run, ct, res.get("Meteorology"), res.get("Land use and land cover"),
-                             res.get("Soil"), None, progress=say)
-            elif mod == "Erosion and hazards":
-                r = safe_run(h, mod, erosion.run, ct, res.get("Meteorology"), res.get("Soil"), res.get("Crops and irrigation"),
-                             res.get("Land use and land cover"), res.get("Terrain and shape"))
-            elif mod == "Context":
-                r = safe_run(h, mod, context.run, ct, res.get("Dams, reservoirs and irrigation"), progress=say)
-            else:
-                r = safe_run(h, mod, layers.run, ct, uploads)
-            res[mod] = r if r is not None else h
-        total, times = trk.done()
+                    def _met():
+                        daily, info = meteo.get_daily(ct, y0, y1, progress=say, elev=tr.extra.get("mean_elev") if tr else None,
+                                                      power_cells=4 if full else 1)
+                        return meteo.run(ct, daily, info)
+                    r = safe_run(h, mod, _met)
+                elif mod == "Land use and land cover":
+                    r = safe_run(h, mod, landcover.run_landcover, ct, progress=say, io_years=None if full else [])
+                elif mod == "Dams, reservoirs and irrigation":
+                    r = safe_run(h, mod, water.run, ct, progress=say)
+                elif mod == "Crops and irrigation":
+                    wl = res.get("Dams, reservoirs and irrigation")
+                    r = safe_run(h, mod, landcover.run_crops, ct, res.get("Land use and land cover"), nd0, nd1,
+                                 progress=say, water_layers=wl.layers if wl else None)
+                elif mod == "Soil":
+                    r = safe_run(h, mod, soil.run, ct, progress=say)
+                elif mod == "Hydrology and water balance":
+                    r = safe_run(h, mod, hydro.run, ct, res.get("Meteorology"), res.get("Land use and land cover"),
+                                 res.get("Soil"), None, progress=say)
+                elif mod == "Erosion and hazards":
+                    r = safe_run(h, mod, erosion.run, ct, res.get("Meteorology"), res.get("Soil"), res.get("Crops and irrigation"),
+                                 res.get("Land use and land cover"), res.get("Terrain and shape"))
+                elif mod == "Context":
+                    r = safe_run(h, mod, context.run, ct, res.get("Dams, reservoirs and irrigation"), progress=say)
+                else:
+                    r = safe_run(h, mod, layers.run, ct, uploads)
+                res[mod] = r if r is not None else h
+            total, times = trk.done()
+        finally:
+            job.__exit__(None, None, None)
         import gc
         gc.collect()
         ss.timing = (total, times)
@@ -751,7 +767,7 @@ def downloads_section(ct, res):
     with c1:
         st.markdown("**📄 PDF report**")
         para = ss.paragraph
-        st.download_button("⬇️ PDF report", data=lambda: report.pdf_bytes(ct, res, para, list(res)),
+        st.download_button("⬇️ PDF report", data=heavy(lambda: report.pdf_bytes(ct, res, para, list(res))),
                            file_name=f"{ct.name} - Know Your Catchment report.pdf", mime="application/pdf",
                            type="primary", width="stretch")
         st.caption("The PDF is made when you click (about 10–30 seconds).")
@@ -761,12 +777,12 @@ def downloads_section(ct, res):
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
     with c3:
         st.markdown("**🗺️ GIS files**")
-        st.download_button("⬇️ Shapefiles and grids (QSWAT-ready)", lambda: report.gis_zip(ct, res), file_name=f"{ct.name} - GIS.zip",
+        st.download_button("⬇️ Shapefiles and grids (QSWAT-ready)", heavy(lambda: report.gis_zip(ct, res)), file_name=f"{ct.name} - GIS.zip",
                            mime="application/zip", width="stretch")
     c1, c2, c3 = st.columns(3)
     with c1:
         st.markdown("**🎨 Every map for QGIS** (GeoTIFF + style)")
-        st.download_button("⬇️ Maps for QGIS", lambda: MP.maps_zip(res), file_name=f"{ct.name} - maps for QGIS.zip",
+        st.download_button("⬇️ Maps for QGIS", heavy(lambda: MP.maps_zip(res)), file_name=f"{ct.name} - maps for QGIS.zip",
                            mime="application/zip", width="stretch")
     with c2:
         st.markdown("**🌍 Google Earth**")

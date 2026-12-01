@@ -6,7 +6,7 @@ IMD weather, water balance, land use, crops, soil, erosion, dams and more. An **
 data your own way, and everything can be downloaded as a PDF, an Excel workbook and QSWAT-ready GIS files.
 
 For the 472 gauged CAMELS-IND catchments (with observed streamflow), use the companion app
-[CAMELS-IND Explorer](https://hpmadival.github.io/CAMELS-IND-Explorer). For SWAT input files, use
+[CAMELS-IND Explorer](https://camels-ind-explorer.streamlit.app). For SWAT input files, use
 [SWAT Saathi](https://swat-saathi.streamlit.app).
 
 ## How it works
@@ -71,6 +71,16 @@ and the time each part took. Add your own layers and a daily streamflow file her
 
 To run it on your own computer: `pip install -r requirements.txt` then `streamlit run app.py`.
 Set the environment variable `KYC_IMD_DIR` to a folder if you want downloaded IMD years kept somewhere specific.
+
+### Big catchments and memory
+
+The free Streamlit server has about 2.7 GB of memory. To stay safe, every delineation is kept under a *cell budget*
+of 4 million cells: small catchments are traced at 30 m, big ones automatically at coarser cells (45 m, 60 m, 90 m,
+135 m, 180 m …). Only the catchment's own box is loaded, not the whole search square. Heavy jobs (delineation, the
+report, PDF, GIS and maps downloads) run one at a time, so two visitors can't crash the server together.
+
+On your own computer you can raise the budget, for example `KYC_CELL_BUDGET=12000000 streamlit run app.py`
+(about 12 million cells needs roughly 4–5 GB of memory).
 
 ## Project layout
 
