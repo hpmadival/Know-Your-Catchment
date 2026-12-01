@@ -31,12 +31,16 @@ class ModuleResult:
         self.notes = []        # short plain-English notes
         self.errors = []       # problems the user should know about
         self.layers = {}       # map layers (GeoDataFrames) for the web map
+        self.rasters = {}      # title -> raster spec, shown as layers on the interactive map
         self.extra = {}        # numbers other modules can reuse
 
     def metric(self, label, value, unit=""):
         self.metrics[label] = (value, unit)
 
     def fig(self, title, fig):
+        spec = getattr(fig, "_kyc_raster", None)
+        if spec is not None:
+            self.rasters[title] = spec
         self.figures[title] = fig_to_png(fig)
 
     def to_dict(self):
@@ -196,6 +200,7 @@ def plot_raster(arr, grid, boundary=None, title="", cmap="viridis", label="",
     classes: list of (value, name, colour) for categorical maps.
     """
     fig, ax = plt.subplots(figsize=figsize)
+    fig._kyc_raster = raster_spec(arr, grid, title, cmap, label, vmin, vmax, classes)
     b = grid.bounds
     extent = (b[0] / 1000, b[2] / 1000, b[1] / 1000, b[3] / 1000)
     if classes:
@@ -233,6 +238,26 @@ def plot_raster(arr, grid, boundary=None, title="", cmap="viridis", label="",
     ax.set_ylabel("Northing (km)")
     ax.tick_params(labelsize=8)
     return fig
+
+
+MAX_LAYER_CELLS = 1200
+
+
+def raster_spec(arr, grid, title, cmap="viridis", label="", vmin=None, vmax=None, classes=None):
+    """A light copy of a map for the interactive map and GeoTIFF downloads (at most 1200 cells on a side)."""
+    from rasterio.transform import Affine
+    rows, cols = arr.shape
+    f = max(1, int(np.ceil(max(rows, cols) / MAX_LAYER_CELLS)))
+    a = np.asarray(arr, dtype="float32")[::f, ::f].copy()
+    t = grid.transform * Affine.scale(f, f)
+    if not classes:
+        fin = a[np.isfinite(a)]
+        if vmin is None:
+            vmin = float(np.nanpercentile(fin, 2)) if fin.size else 0.0
+        if vmax is None:
+            vmax = float(np.nanpercentile(fin, 98)) if fin.size else 1.0
+    return {"arr": a, "transform": t, "crs": grid.crs, "title": title, "cmap": cmap, "label": label,
+            "vmin": vmin, "vmax": vmax, "classes": classes, "res": grid.res * f}
 
 
 def class_area_table(arr, mask, classes, cell_area_km2, name_col="Class"):

@@ -571,3 +571,56 @@ def subbasin_outlet_points(ct):
                              "INLET": np.zeros(len(t), "int32"), "RES": np.zeros(len(t), "int32"),
                              "PTSOURCE": np.zeros(len(t), "int32"),
                              "Name": [f"Subbasin {i}" for i in t["Subbasin"]]}, geometry=pts, crs="EPSG:4326")
+
+
+NUMBERS = [
+    ("Area", "km²", "Land that drains to the outlet."),
+    ("Perimeter", "km", "Length of the boundary."),
+    ("Longest flow path", "km", "The longest route water travels to the outlet."),
+    ("Basin length", "km", "Straight-line distance from the outlet to the farthest point of the boundary."),
+    ("Total stream length", "km", "All streams added together (above the stream threshold)."),
+    ("Drainage density", "km per km²", "Stream length per km² of land: higher means more, closer streams."),
+    ("Number of subbasins", "", "One per stream segment, as SWAT splits a catchment."),
+    ("Highest stream order", "", "Strahler order at the outlet: 1 = small headwater streams."),
+    ("Lowest elevation", "m", "Elevation at the outlet."),
+    ("Highest elevation", "m", "Elevation at the highest point."),
+    ("Relief", "m", "Highest minus lowest elevation."),
+    ("Mean slope", "%", "Average steepness of the land."),
+    ("Form factor", "", "Area ÷ basin length². Near 0.8 = round; low = long and narrow."),
+    ("Circularity ratio", "", "How close the shape is to a circle (1 = a perfect circle)."),
+    ("Elongation ratio", "", "1 = round; under 0.7 = elongated."),
+    ("Time of concentration", "hours", "Kirpich (1940): time for water from the far end to reach the outlet."),
+]
+
+
+def catchment_numbers(ct):
+    """The quick catchment numbers shown in Step 1 (same list as SWAT Saathi)."""
+    g = ct.grid
+    poly = ct.boundary.to_crs(g.crs).geometry.iloc[0]
+    A = ct.area_km2
+    P = poly.length / 1000
+    lfp = float(ct.flowpath["Distance from outlet (km)"].max())
+    ox, oy = _from_wgs(g.crs, *ct.outlet)
+    ext = poly.exterior if poly.geom_type == "Polygon" else max(poly.geoms, key=lambda p: p.area).exterior
+    bx, by = np.asarray(ext.xy)
+    lb = float(np.max(np.hypot(bx - ox, by - oy))) / 1000
+    L = float(ct.stream_lines["Length (km)"].sum()) if ct.stream_lines is not None and len(ct.stream_lines) else 0.0
+    v = ct.dem[ct.mask & np.isfinite(ct.dem)]
+    lo, hi = float(np.nanmin(v)), float(np.nanmax(v))
+    gy, gx = np.gradient(np.where(np.isfinite(ct.dem), ct.dem, np.nanmean(ct.dem)).astype("float64"), g.res)
+    slope = np.hypot(gx, gy)[ct.mask] * 100
+    Lm = max(lfp * 1000, g.res)
+    tc = 0.0195 * Lm ** 0.77 * (max(hi - lo, 1.0) / Lm) ** -0.385 / 60
+    vals = {"Area": A, "Perimeter": P, "Longest flow path": lfp, "Basin length": lb, "Total stream length": L,
+            "Drainage density": L / A if A else 0, "Number of subbasins": len(ct.sub_table),
+            "Highest stream order": int(ct.order.max()), "Lowest elevation": lo, "Highest elevation": hi,
+            "Relief": hi - lo, "Mean slope": float(np.nanmean(slope)), "Form factor": A / lb ** 2 if lb else 0,
+            "Circularity ratio": 4 * math.pi * A / P ** 2, "Elongation ratio": (2 / lb) * math.sqrt(A / math.pi) if lb else 0,
+            "Time of concentration": tc}
+    rows = []
+    for name, unit, what in NUMBERS:
+        x = vals[name]
+        txt = f"{x:,.0f}" if name in ("Number of subbasins", "Highest stream order") or abs(x) >= 100 else \
+            (f"{x:,.2f}" if abs(x) < 10 else f"{x:,.1f}")
+        rows.append({"Number": name, "Value": txt, "Unit": unit, "What it means": what})
+    return pd.DataFrame(rows), vals

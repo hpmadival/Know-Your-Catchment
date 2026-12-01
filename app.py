@@ -1,36 +1,52 @@
-"""Know Your Catchment: everything about a catchment in India, from open data.
+"""Know Your Catchment: delineate any catchment in India and learn everything about it from open data.
 
-Run with:  streamlit run app.py
+Layout (like SWAT Saathi and the IMD Data Puller):
+  ① Your catchment  - one map: click or type an outlet, or upload / draw a boundary; streams and subbasins
+  ② The report      - Quick, Full or your own choice; your own layers and streamflow
+  ③ Results         - Overview, Maps, one section per topic, Weather Lab, Streamflow Lab, Explorer, Downloads
+
+Run it with:   streamlit run app.py
 """
-import math
+import datetime
+import json
 import os
-from datetime import date
 
+import folium
 import numpy as np
 import pandas as pd
+import shapely
 import streamlit as st
+from folium.plugins import Draw, Fullscreen, Geocoder, MousePosition
+from shapely.geometry import Point, mapping, shape
+from streamlit_folium import st_folium
 
-st.set_page_config(page_title="Know Your Catchment", page_icon="💧", layout="wide")
-
-import altair as alt  # noqa: E402
-import folium  # noqa: E402
-from streamlit_folium import st_folium  # noqa: E402
+st.set_page_config(page_title="Know Your Catchment · everything about a catchment in India", page_icon="💧",
+                   layout="wide", initial_sidebar_state="collapsed")
 
 from kyc import catchment as C  # noqa: E402
+from kyc import imd_tools as T  # noqa: E402
 from kyc.common import ModuleResult, safe_run  # noqa: E402
 from kyc.limits import LIMITS  # noqa: E402
+from kyc.tracker import Tracker, took  # noqa: E402
 
-VERSION = "2026-12-01 open-data rebuild (pyflwdir + IMD)"
-THIS_YEAR = date.today().year
-LAST_YEAR = THIS_YEAR - 1
+VERSION = "2026-12-01 · Part 1 (SWAT Saathi delineation, maps, Weather and Streamflow Labs)"
+HERE = os.path.dirname(os.path.abspath(__file__))
+TODAY = datetime.date.today()
+LAST_YEAR = TODAY.year - 1 if TODAY.month >= 6 else TODAY.year - 2   # latest year IMD has usually published
+INDIA_CENTRE, INDIA_ZOOM = [22.5, 80.5], 5
+ss = st.session_state
+for k, v in {"ct": None, "res": {}, "pdf": None, "paragraph": "", "flow": None, "outlet_pt": None,
+             "boundary_gdf": None, "map_version": 0, "timing": None, "seen_drawing": None}.items():
+    ss.setdefault(k, v)
+
 MODULES = ["Terrain and shape", "Subbasins and streams", "Meteorology", "Hydrology and water balance",
            "Land use and land cover", "Crops and irrigation", "Soil", "Erosion and hazards",
            "Dams, reservoirs and irrigation", "Context", "Your own layers"]
 HELP = {
     "Terrain and shape": "Area, shape, stream orders, slope, aspect, hypsometry, profile, time of concentration",
     "Subbasins and streams": "SWAT-style subbasins, routing table, reach lengths and slopes",
-    "Meteorology": "IMD rainfall and temperature, NASA POWER humidity, wind, sunshine; PET, extremes, trends, SPI, rainfall by subbasin",
-    "Hydrology and water balance": "MODIS ET water balance, Budyko, curve number runoff, and your streamflow if uploaded",
+    "Meteorology": "IMD rainfall and temperature (both grids), NASA POWER humidity, wind, sunshine; PET, extremes, trends, SPI",
+    "Hydrology and water balance": "MODIS ET water balance, Budyko, curve number runoff",
     "Land use and land cover": "ESA WorldCover 2021; Esri 10 m change since 2017 (Full report)",
     "Crops and irrigation": "NDVI seasons, cropping intensity, likely irrigated cropland",
     "Soil": "SoilGrids texture, carbon, pH, soil groups, water holding, K factor",
@@ -41,19 +57,39 @@ HELP = {
 QUICK = ["Terrain and shape", "Subbasins and streams", "Meteorology", "Land use and land cover", "Soil",
          "Dams, reservoirs and irrigation"]
 FULL = [m for m in MODULES if m != "Your own layers"]
-LINKS = {"CAMELS-IND Explorer (the 472 gauged catchments)": "https://camels-ind-explorer.streamlit.app",
-         "SWAT Saathi (SWAT input files)": "https://swat-saathi.streamlit.app",
-         "IMD Data Puller (IMD gridded data)": "https://imd-data-puller-app.streamlit.app"}
+# rough seconds per part, for the progress bar's time-left estimate
+WEIGHTS = {"Terrain and shape": 6, "Subbasins and streams": 4, "Meteorology": 60, "Land use and land cover": 25,
+           "Dams, reservoirs and irrigation": 30, "Crops and irrigation": 120, "Soil": 40,
+           "Hydrology and water balance": 40, "Erosion and hazards": 10, "Context": 25, "Your own layers": 3}
+LINKS = {"CAMELS-IND Explorer": "https://camels-ind-explorer.streamlit.app",
+         "SWAT Saathi": "https://swat-saathi.streamlit.app",
+         "IMD Data Puller": "https://imd-data-puller-app.streamlit.app",
+         "Hydro Gap Fill": "https://hpmadival.github.io/Hydro-Gap-Fill/"}
+SUB_COLOURS = ["#e57373", "#64b5f6", "#81c784", "#ffb74d", "#ba68c8", "#4db6ac", "#f06292", "#aed581",
+               "#ffd54f", "#7986cb", "#a1887f", "#4dd0e1"]
 
-ss = st.session_state
-for k, v in {"ct": None, "res": {}, "click": None, "pdf": None, "paragraph": "", "user_layers": [],
-             "flow": None}.items():
-    ss.setdefault(k, v)
+st.markdown("""
+<style>
+footer {visibility: hidden; height: 0;}
+header[data-testid="stHeader"] {background: transparent;}
+.block-container {padding-top: 3.6rem; padding-bottom: 2rem; max-width: 1500px;}
+div[data-testid="stMetric"] {background: rgba(42,120,214,0.07); border: 1px solid rgba(128,140,155,0.28);
+                             border-radius: 10px; padding: 10px 14px;}
+div[data-testid="stMetricLabel"] p {font-size: 0.85rem; opacity: 0.75;}
+.hint {font-size: 0.92rem; opacity: 0.8; margin-bottom: 0.3rem;}
+.tagline {font-size: 1.05rem; opacity: 0.9; margin-top: -0.6rem;}
+.step {font-size: 1.3rem; font-weight: 700; margin: 1.4rem 0 0.5rem 0; display: flex; align-items: center;}
+.step-n {display: inline-flex; width: 1.9rem; height: 1.9rem; border-radius: 50%; background: #2a78d6;
+         color: #ffffff; align-items: center; justify-content: center; margin-right: 0.6rem; font-size: 1.05rem;}
+.step-sub {font-weight: 400; opacity: 0.6; font-size: 0.95rem; margin-left: 0.7rem;}
+</style>""", unsafe_allow_html=True)
 
 
-# ----------------------------------------------------------------------------
-# Helpers
-# ----------------------------------------------------------------------------
+def step_title(n, text, sub=""):
+    st.markdown(f"<div class='step'><span class='step-n'>{n}</span>{text}"
+                + (f"<span class='step-sub'>{sub}</span>" if sub else "") + "</div>", unsafe_allow_html=True)
+
+
 def fmt_value(v):
     if isinstance(v, (float, np.floating)):
         if np.isnan(v):
@@ -76,240 +112,413 @@ def show_metrics(metrics, ncol=4):
                 col.caption(u)
 
 
-def base_map(center=(22.5, 79.0), zoom=5):
-    m = folium.Map(location=center, zoom_start=zoom, tiles=None, control_scale=True)
-    folium.TileLayer("OpenStreetMap", name="Street map").add_to(m)
-    folium.TileLayer(tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-                     attr="Esri World Imagery", name="Satellite").add_to(m)
-    folium.TileLayer(tiles="https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", attr="OpenTopoMap (CC-BY-SA)",
-                     name="Topographic").add_to(m)
+def dark_mode():
+    try:
+        return (st.context.theme.type or "light") == "dark"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Cached map pieces
+# ---------------------------------------------------------------------------
+@st.cache_resource(show_spinner=False)
+def india_layers():
+    with open(os.path.join(HERE, "data", "india-boundary.geojson"), encoding="utf-8") as f:
+        india = json.load(f)
+    area = shapely.simplify(shape(india["geometry"]).buffer(0.05), 0.05)
+    grids = {}
+    for key, grid in (("rain", T.RAIN_GRID), ("tmax", T.TEMP_GRID)):
+        x0, y0, x1, y1 = grid.bounds
+        xs, ys = np.arange(x0, x1 + 1e-9, grid.step), np.arange(y0, y1 + 1e-9, grid.step)
+        lines = ([shapely.LineString([(x, y0), (x, y1)]) for x in xs] + [shapely.LineString([(x0, y), (x1, y)]) for y in ys])
+        clipped = shapely.set_precision(shapely.intersection(shapely.MultiLineString(lines), area), 0.001)
+        grids[key] = {"type": "Feature", "properties": {}, "geometry": mapping(clipped)}
+    return india, grids
+
+
+@st.cache_data(show_spinner=False, max_entries=200)
+def preview_cells(wkb, var):
+    from shapely import wkb as W
+    return T.cells_for_site(T.Site("x", W.loads(wkb)), var)
+
+
+def cells_geojson(geom, var):
+    h = T.VARIABLES[var]["grid"].step / 2
+    feats = []
+    cells = preview_cells(geom.wkb, var)
+    for la, lo, fr, w in zip(cells["Latitude"], cells["Longitude"], cells["Fraction of cell inside"], cells["Weight"]):
+        frac = float(fr) if np.isfinite(fr) else 1.0
+        feats.append({"type": "Feature",
+                      "properties": {"tip": f"IMD cell {la:.2f} N, {lo:.2f} E · {frac * 100:.0f}% of the cell inside · "
+                                            f"weight {w * 100:.1f}%", "op": round(0.08 + 0.35 * min(frac, 1.0), 3)},
+                      "geometry": {"type": "Polygon", "coordinates": [[[lo - h, la - h], [lo + h, la - h], [lo + h, la + h],
+                                                                       [lo - h, la + h], [lo - h, la - h]]]}})
+    return {"type": "FeatureCollection", "features": feats}
+
+
+def base_layer(m, base):
+    if base == "Light map":
+        folium.TileLayer("Esri.WorldGrayCanvas", name="Light map").add_to(m)
+    elif base == "Dark map":
+        folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+                         attr="Tiles &copy; Esri", name="Dark map", max_zoom=16).add_to(m)
+    elif base == "Satellite":
+        folium.TileLayer("Esri.WorldImagery", name="Satellite").add_to(m)
+    elif base == "Topographic":
+        folium.TileLayer("OpenTopoMap", name="Topographic").add_to(m)
+    else:
+        folium.TileLayer("OpenStreetMap", name="Street map").add_to(m)
+
+
+def add_catchment(m, ct, on_dark, subbasins=True, streams=True):
+    if subbasins and ct.subbasins is not None:
+        fg = folium.FeatureGroup(name="Subbasins")
+        F = "Flows into subbasin (0 = outlet)"
+        for _, row in ct.subbasins.iterrows():
+            col = SUB_COLOURS[int(row["Subbasin"]) % len(SUB_COLOURS)]
+            folium.GeoJson(mapping(row.geometry.simplify(0.0002)),
+                           style_function=lambda _, c=col: {"color": "#ffffff" if on_dark else "#5f6b7a", "weight": 0.8,
+                                                            "fillColor": c, "fillOpacity": 0.28},
+                           tooltip=(f"Subbasin {row['Subbasin']} · {row['Area (km²)']:,.2f} km² · flows into "
+                                    + ("the outlet" if row[F] == 0 else f"subbasin {row[F]}"))).add_to(fg)
+        fg.add_to(m)
+    if streams and ct.stream_lines is not None:
+        fs = folium.FeatureGroup(name="Streams")
+        for _, r in ct.stream_lines.iterrows():
+            folium.PolyLine([(y, x) for x, y in r.geometry.coords], color="#1565c0", weight=0.8 + 0.9 * r["Stream order"],
+                            opacity=0.95, tooltip=f"Stream, order {r['Stream order']}, {r['Length (km)']:,.2f} km, "
+                                                  f"in subbasin {r['Subbasin']}").add_to(fs)
+        fs.add_to(m)
+    folium.GeoJson(ct.boundary.__geo_interface__, name="Catchment boundary", tooltip=f"{ct.name}: {ct.area_km2:,.1f} km²",
+                   style_function=lambda _: {"color": "#eb6834", "weight": 2.6, "fillOpacity": 0}).add_to(m)
+    folium.CircleMarker([ct.outlet[1], ct.outlet[0]], radius=7, color="#ffffff", weight=2, fill=True, fill_color="#eb6834",
+                        fill_opacity=1, tooltip=f"Outlet (moved {ct.snap_distance_m:,.0f} m onto the river)").add_to(m)
+
+
+def build_map(mode, base, grid_var, ct):
+    india, grids = india_layers()
+    m = folium.Map(location=INDIA_CENTRE, zoom_start=INDIA_ZOOM, tiles=None, control_scale=True, min_zoom=4,
+                   prefer_canvas=True)
+    base_layer(m, base)
+    on_dark = base in ("Satellite", "Dark map")
+    line = "#ffffff" if base == "Satellite" else ("#aab2bd" if base == "Dark map" else "#8a8f98")
+    if grid_var:
+        folium.GeoJson(grids[grid_var], name="IMD grid", interactive=False,
+                       style_function=lambda _: {"color": line, "weight": 0.5, "opacity": 0.45}).add_to(m)
+    folium.GeoJson(india, name="India boundary", interactive=False,
+                   style_function=lambda _: {"color": "#e6e9ee" if on_dark else "#3d4652", "weight": 1.3, "fill": False}).add_to(m)
+    shapes = []
+    if ct is not None:
+        if grid_var:
+            folium.GeoJson(cells_geojson(ct.boundary.geometry.iloc[0], grid_var), name="IMD cells used",
+                           style_function=lambda f: {"color": "#2a78d6", "weight": 0.6, "fillColor": "#2a78d6",
+                                                     "fillOpacity": f["properties"]["op"]},
+                           tooltip=folium.GeoJsonTooltip(fields=["tip"], labels=False)).add_to(m)
+        add_catchment(m, ct, on_dark)
+        shapes.append(ct.boundary.geometry.iloc[0])
+    else:
+        if ss.boundary_gdf is not None and mode == "boundary":
+            g = ss.boundary_gdf.geometry.iloc[0]
+            folium.GeoJson(mapping(g), tooltip="Your boundary",
+                           style_function=lambda _: {"color": "#eb6834", "weight": 2.6, "fillOpacity": 0.06}).add_to(m)
+            shapes.append(g)
+        if ss.outlet_pt is not None:
+            p = Point(*ss.outlet_pt)
+            folium.CircleMarker([p.y, p.x], radius=7, color="#ffffff", weight=2, fill=True, fill_color="#eb6834",
+                                fill_opacity=1, tooltip="Your outlet").add_to(m)
+            shapes.append(p.buffer(0.08))
+    draw = {"marker": mode != "boundary", "rectangle": mode == "boundary",
+            "polygon": {"allowIntersection": False} if mode == "boundary" else False,
+            "polyline": False, "circle": False, "circlemarker": False}
+    Draw(position="topleft", draw_options=draw, edit_options={"edit": False, "remove": False}).add_to(m)
+    Geocoder(position="topright", collapsed=True, add_marker=False).add_to(m)
+    MousePosition(position="bottomleft", separator=" N,  ", num_digits=4, prefix="",
+                  lat_formatter="function(n){return L.Util.formatNum(n,4)}",
+                  lng_formatter="function(n){return L.Util.formatNum(n,4) + ' E'}").add_to(m)
+    Fullscreen(position="topleft").add_to(m)
+    if ct is not None:
+        folium.LayerControl(collapsed=True).add_to(m)
+    if shapes:
+        minx, miny, maxx, maxy = np.array([g.bounds for g in shapes]).T
+        pad = 0.05 if (maxx.max() - minx.min()) < 1 else 0.15
+        m.fit_bounds([[miny.min() - pad, minx.min() - pad], [maxy.max() + pad, maxx.max() + pad]])
     return m
 
 
-STYLES = {"Large dams (NRLD)": "#d7301f", "Reservoirs (OSM)": "#08519c", "Canals (OSM)": "#ef6548",
-          "Rivers (OSM)": "#2171b5", "Tanks and lakes (OSM)": "#4292c6", "Dams and weirs (OSM)": "#7f2704"}
+def reset_results():
+    ss.res, ss.pdf, ss.paragraph, ss.timing = {}, None, "", None
+    for k in ("wl_tables_key", "overlays"):
+        ss.pop(k, None)
 
 
-def catchment_map(ct, layers=None, height=480, show_subbasins=True, key="map"):
-    b = ct.boundary.total_bounds
-    m = base_map(((b[1] + b[3]) / 2, (b[0] + b[2]) / 2), 9)
-    sb = ct.subbasins
-    if sb is not None and len(sb):
-        pal = ["#8dd3c7", "#ffffb3", "#bebada", "#fb8072", "#80b1d3", "#fdb462", "#b3de69", "#fccde5",
-               "#d9d9d9", "#bc80bd", "#ccebc5", "#ffed6f"]
-        F = "Flows into subbasin (0 = outlet)"
-        sbs = sb[["Subbasin", "Area (km²)", F, "geometry"]].copy()
-        sbs["geometry"] = sbs.geometry.simplify(0.0003)
-        folium.GeoJson(sbs.__geo_interface__, name="Subbasins", show=show_subbasins,
-                       style_function=lambda f: {"color": "#555555", "weight": 0.8, "fillOpacity": 0.35,
-                                                 "fillColor": pal[int(f["properties"]["Subbasin"]) % len(pal)]},
-                       tooltip=folium.GeoJsonTooltip(["Subbasin", "Area (km²)", F],
-                                                     aliases=["Subbasin", "Area (km²)", "Flows into"])).add_to(m)
-    folium.GeoJson(ct.boundary.__geo_interface__, name="Catchment boundary",
-                   style_function=lambda f: {"color": "#d7301f", "weight": 2.5, "fillOpacity": 0}).add_to(m)
-    if ct.stream_lines is not None and len(ct.stream_lines):
-        fg = folium.FeatureGroup(name="Streams")
-        for _, row in ct.stream_lines.iterrows():
-            folium.PolyLine([(y, x) for x, y in row.geometry.coords], color="#08519c",
-                            weight=0.6 + 0.7 * row["Stream order"], opacity=0.9,
-                            tooltip=f"Stream order {row['Stream order']}, subbasin {row['Subbasin']}").add_to(fg)
-        fg.add_to(m)
-    folium.Marker((ct.outlet[1], ct.outlet[0]), tooltip="Outlet", icon=folium.Icon(color="red", icon="tint")).add_to(m)
-    for i, (name, g) in enumerate((layers or {}).items()):
-        if g is None or not len(g):
-            continue
-        col = STYLES.get(name, ["#e41a1c", "#4daf4a", "#984ea3", "#ff7f00", "#a65628"][i % 5])
-        fg = folium.FeatureGroup(name=name, show=name not in ("Rivers (OSM)", "Tanks and lakes (OSM)"))
-        for _, row in g.head(3000).iterrows():
-            geom = row.geometry
-            tip = f"{name}: {row.get('Name', '') or ''}"
+# ---------------------------------------------------------------------------
+# Header
+# ---------------------------------------------------------------------------
+if ss.pop("load_example", False):
+    ss.area_mode = "📍 Click the outlet"
+    ss.outlet_pt = (75.0348, 12.8946)
+    ss.ct = None
+    ss.kyc_name = "Netravati at Bantwal"
+    reset_results()
+    ss.map_version += 1
+
+head_l, head_r = st.columns([3, 1])
+head_l.markdown("## 💧 Know Your Catchment")
+head_l.markdown("<div class='tagline'><b>Everything about any catchment in India, from open data</b></div>"
+                "<div class='hint'>Delineate a catchment with streams and subbasins, then get its terrain, IMD weather "
+                "(both grids), water balance, land use, crops, soil, erosion, dams and more, as maps, a report and "
+                "labs to play with, including your own streamflow.</div>", unsafe_allow_html=True)
+if head_r.button("✨ Try an example", width="stretch", help="Places an outlet on the Netravati river at Bantwal."):
+    ss.load_example = True
+    st.rerun()
+THEMES = {"☀️ Light": "Light", "🌙 Dark": "Dark", "💻 System": "System"}
+if "theme_choice" not in ss:
+    ss.theme_choice = "🌙 Dark" if dark_mode() else "☀️ Light"
+    ss.theme_applied = ss.theme_choice
+choice = head_r.segmented_control("Theme", list(THEMES), key="theme_choice", width="stretch",
+                                  label_visibility="collapsed")
+if choice and choice != ss.get("theme_applied"):
+    ss.theme_applied = choice
+    st.html(f"""<script>
+    (async () => {{
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const doc = document;
+      const menuBtn = doc.querySelector('[data-testid="stMainMenu"] button') || doc.querySelector('[data-testid="stMainMenu"]');
+      if (!menuBtn) return;
+      const item = () => doc.querySelector('[data-testid="stMainMenuItem-theme-{THEMES[choice]}"]');
+      const isOpen = () => !!doc.querySelector('[data-testid^="stMainMenuItem"]');
+      if (!isOpen()) menuBtn.click();
+      for (let i = 0; i < 40 && !item(); i++) await wait(25);
+      if (item()) item().click();
+      await wait(60);
+      for (let i = 0; i < 5 && isOpen(); i++) {{
+        const el = doc.querySelector('[data-testid^="stMainMenuItem"]') || doc.body;
+        el.dispatchEvent(new KeyboardEvent('keydown', {{key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true}}));
+        await wait(60);
+        if (isOpen()) {{ menuBtn.click(); await wait(80); }}
+      }}
+    }})();
+    </script>""", unsafe_allow_javascript=True)
+
+# ---------------------------------------------------------------------------
+# Step ①: your catchment
+# ---------------------------------------------------------------------------
+MODES = {"📍 Click the outlet": "click", "⌨️ Type coordinates": "type", "🗺️ Upload or draw a boundary": "boundary"}
+MODE_HELP = {
+    "click": "Click 📍 on the map (left edge), then click on or near the river: a gauge, a dam, a bridge. The point "
+             "moves onto the biggest river nearby, so you do not need to be exact. Search a place name with 🔍.",
+    "type": "Type the outlet's latitude and longitude (for example a CWC gauge), then press Use this outlet.",
+    "boundary": "Upload your catchment boundary (shapefile, GeoJSON, GeoPackage or KML), or draw it with ⬠ or ▭ on the "
+                "map. An outlet is optional: without one, the lowest main-river cell inside is used.",
+}
+
+
+@st.fragment
+def area_section():
+    step_title("①", "Your catchment", "choose one way to define it")
+    if not ss.get("area_mode"):
+        ss.area_mode = "📍 Click the outlet"
+    picked = st.segmented_control("How?", list(MODES), key="area_mode", label_visibility="collapsed", width="stretch")
+    mode = MODES[picked or "📍 Click the outlet"]
+    st.markdown(f"<div class='hint'>{MODE_HELP[mode]}</div>", unsafe_allow_html=True)
+    ct = ss.ct
+    t1, t2 = st.columns([1, 1.5])
+    gsel = t1.radio("IMD grid", ["Off", "Rainfall 0.25°", "Temperature 1°"], horizontal=True, key="grid_choice",
+                    index=0 if ct is None else 1)
+    grid_var = {"Off": None, "Rainfall 0.25°": "rain", "Temperature 1°": "tmax"}[gsel]
+    bases = ["Light map", "Dark map", "Street map", "Satellite", "Topographic"]
+    if "base_choice" not in ss:
+        ss.base_choice = "Dark map" if dark_mode() else "Light map"
+    base = t2.radio("Base map", bases, horizontal=True, key="base_choice", label_visibility="collapsed")
+    out = st_folium(build_map(mode, base, grid_var, ct), key=f"map_{mode}_{ss.map_version}", height=540,
+                    use_container_width=True, returned_objects=["last_active_drawing"])
+    drawing = (out or {}).get("last_active_drawing")
+    if drawing and drawing.get("geometry"):
+        sig = json.dumps(drawing["geometry"], sort_keys=True)
+        if sig != ss.seen_drawing:
+            ss.seen_drawing = sig
+            geom = shape(drawing["geometry"])
             if geom.geom_type == "Point":
-                folium.CircleMarker((geom.y, geom.x), radius=5, color=col, fill=True, fill_opacity=0.9, tooltip=tip).add_to(fg)
+                ss.outlet_pt = (round(geom.x, 5), round(geom.y, 5))
             else:
-                folium.GeoJson(geom.__geo_interface__, tooltip=tip,
-                               style_function=lambda f, c=col: {"color": c, "weight": 1.5, "fillColor": c,
-                                                                "fillOpacity": 0.6}).add_to(fg)
-        fg.add_to(m)
-    folium.LayerControl(collapsed=True).add_to(m)
-    m.fit_bounds([[b[1], b[0]], [b[3], b[2]]])
-    st_folium(m, height=height, use_container_width=True, returned_objects=[],
-              key=f"{key}_{id(ct)}_{ct.stream_threshold_km2}_{len(layers or {})}")
-
-
-# ----------------------------------------------------------------------------
-# Sidebar
-# ----------------------------------------------------------------------------
-with st.sidebar:
-    st.title("💧 Know Your Catchment")
-    st.write("Everything about any catchment in India in one place: terrain, subbasins, IMD weather, water "
-             "balance, land use, crops, soil, erosion, dams and more, all from free open data.")
-    st.markdown("**Steps**\n1. Find the catchment\n2. Choose streams and subbasins\n3. Make the report\n"
-                "4. Read, analyse and download")
-    st.markdown("**Related apps**")
-    for k, v in LINKS.items():
-        st.markdown(f"- [{k}]({v})")
-    with st.expander("Limits of this app (please read)"):
-        for k, v in LIMITS:
-            st.markdown(f"**{k}.** {v}")
-    st.caption("Open data: Copernicus DEM, IMD gridded rainfall and temperature, NASA POWER, ESA WorldCover, Esri "
-               "land cover, MODIS, SoilGrids, JRC surface water, OpenStreetMap, CWC National Register of Large Dams, "
-               "geoBoundaries, WorldPop. Nothing you upload is stored.")
-    st.caption(f"Version: {VERSION}")
-
-st.title("Know Your Catchment")
-st.caption("Pick an outlet or upload a boundary, and get a full picture of the catchment from open data.")
-
-# ----------------------------------------------------------------------------
-# Step 1
-# ----------------------------------------------------------------------------
-st.header("Step 1. Find the catchment")
-how = st.radio("How do you want to define it?", ["Click the outlet on a map", "Type outlet coordinates",
-                                                 "Upload a catchment boundary"], horizontal=True)
-outlet, boundary = None, None
-if how == "Click the outlet on a map":
-    st.write("Zoom in and click on or near the river where you want the outlet (a gauge, a dam, a bridge). The point "
-             "is moved onto the biggest river within 1 km, so you do not need to be exact. The satellite layer "
-             "(top-right icon) helps you see the river.")
-    center = (ss.click[1], ss.click[0]) if ss.click else (15.5, 76.0)
-    m = base_map(center, 11 if ss.click else 5)
-    if ss.click:
-        folium.Marker((ss.click[1], ss.click[0]), tooltip="Chosen outlet", icon=folium.Icon(color="red")).add_to(m)
-    folium.LayerControl(collapsed=True).add_to(m)
-    out = st_folium(m, height=440, use_container_width=True, returned_objects=["last_clicked"], key="clickmap")
-    if out and out.get("last_clicked"):
-        new = (round(out["last_clicked"]["lng"], 5), round(out["last_clicked"]["lat"], 5))
-        if new != ss.click:
-            ss.click = new
-            st.rerun()
-    if ss.click:
-        st.success(f"Outlet chosen: {ss.click[1]:.5f} N, {ss.click[0]:.5f} E")
-        outlet = ss.click
-elif how == "Type outlet coordinates":
-    c1, c2 = st.columns(2)
-    lat = c1.number_input("Latitude (°N)", value=14.3, min_value=6.0, max_value=37.5, step=0.0001, format="%.5f")
-    lon = c2.number_input("Longitude (°E)", value=75.6, min_value=68.0, max_value=98.0, step=0.0001, format="%.5f")
-    outlet = (lon, lat)
-else:
-    files = st.file_uploader("The boundary: a zipped shapefile, or the .shp, .shx, .dbf and .prj files together, or "
-                             "GeoJSON / KML / GeoPackage", accept_multiple_files=True,
-                             type=["zip", "shp", "shx", "dbf", "prj", "cpg", "geojson", "json", "kml", "gpkg"])
-    typed = st.checkbox("Also give the outlet (optional; otherwise the lowest main-river cell is used)")
-    if typed:
-        c1, c2 = st.columns(2)
-        outlet = (c2.number_input("Outlet longitude (°E)", value=75.6, step=0.0001, format="%.5f"),
-                  c1.number_input("Outlet latitude (°N)", value=14.3, step=0.0001, format="%.5f"))
-    if files:
-        try:
-            gdf, note = C.read_vector_upload(files)
-            boundary = C.boundary_from_upload(gdf)
-            if note:
-                st.warning(note)
-            if outlet is None:
-                outlet = C.outlet_from_upload(gdf)
-            a = boundary.to_crs(C.utm_epsg(*boundary.geometry.iloc[0].representative_point().coords[0])).area.iloc[0] / 1e6
-            st.success(f"Boundary read: about {a:,.1f} km².")
-        except Exception as e:  # noqa: BLE001
-            st.error(f"Could not read the upload: {e}")
-            boundary = None
-
-c1, c2 = st.columns([2, 1])
-cname = c1.text_input("Catchment name (used in the report)", value="My catchment")
-burn = c2.checkbox("Burn the major rivers into the DEM", value=True,
-                   help="Lowers the DEM by 10 m along the 110 major rivers of India (India-WRIS river lines kept in "
-                        "the app), so flow on flat plains follows the real river. Small streams are not affected.")
-ready = boundary is not None or (outlet is not None and how != "Upload a catchment boundary")
-if st.button("Find the catchment", type="primary", disabled=not ready):
-    ss.res, ss.pdf, ss.paragraph = {}, None, ""
-    with st.status("Working on the catchment…", expanded=True) as status:
-        try:
-            if boundary is not None:
-                ct = C.from_polygon(boundary, outlet, progress=st.write, burn_rivers=burn)
-            else:
-                ct = C.trace_outlet(outlet[0], outlet[1], progress=st.write, burn_rivers=burn)
-            ct.name = cname
-            ss.ct = ct
-            status.update(label=f"Catchment ready: {ct.area_km2:,.1f} km²", state="complete", expanded=False)
-        except Exception as e:  # noqa: BLE001
+                import geopandas as gpd
+                ss.boundary_gdf = gpd.GeoDataFrame({"Name": ["Drawn boundary"]}, geometry=[shapely.make_valid(geom)], crs="EPSG:4326")
             ss.ct = None
-            status.update(label="Something went wrong", state="error")
-            st.error(f"{type(e).__name__}: {e}")
+            reset_results()
+            ss.map_version += 1
+            st.rerun(scope="fragment")
+    st.markdown("<div class='hint' style='font-size:0.85rem'><span style='color:#eb6834;font-weight:700'>━ Orange</span>: "
+                "your outlet and catchment · <span style='color:#2a78d6;font-weight:700'>▪ Blue squares</span>: IMD cells "
+                "used (darker = more of the cell inside) · <span style='color:#1565c0;font-weight:700'>━ Blue lines</span>: "
+                "streams, thicker for higher orders · coloured patches: subbasins</div>", unsafe_allow_html=True)
 
-ct = ss.ct
-if ct is not None:
-    ct.name = cname or ct.name
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Catchment area", f"{ct.area_km2:,.1f} km²")
-    c2.metric("Cell size", f"{ct.grid.res:.0f} m")
-    c3.metric("Outlet moved onto the river by", f"{ct.snap_distance_m:,.0f} m")
-    c4.metric("Longest flow path", f"{ct.flowpath['Distance from outlet (km)'].max():,.1f} km")
-    for w in ct.warnings:
-        st.warning(w)
-    st.caption(ct.method)
-
-    # ------------------------------------------------------------------------
-    # Step 2
-    # ------------------------------------------------------------------------
-    st.header("Step 2. Streams and subbasins")
-    st.write("A stream starts where at least this much land drains into a cell. Every junction starts a new "
-             "subbasin, as in SWAT: a smaller threshold gives more streams and more, smaller subbasins.")
+    if ct is None:
+        if mode == "type":
+            c1, c2, c3 = st.columns([1, 1, 0.7])
+            la = c1.number_input("Latitude (°N)", 6.0, 37.5, value=None, format="%.4f", placeholder="12.8946", key="ty_lat")
+            lo = c2.number_input("Longitude (°E)", 68.0, 98.0, value=None, format="%.4f", placeholder="75.0348", key="ty_lon")
+            c3.write("")
+            if c3.button("Use this outlet", width="stretch") and la is not None and lo is not None:
+                ss.outlet_pt = (lo, la)
+                ss.map_version += 1
+                st.rerun(scope="fragment")
+        elif mode == "boundary":
+            files = st.file_uploader("Your boundary: a zipped shapefile, the .shp .shx .dbf .prj parts together, GeoJSON, "
+                                     "GeoPackage or KML (any coordinate system)", accept_multiple_files=True, key="bnd_upload",
+                                     type=["zip", "shp", "shx", "dbf", "prj", "cpg", "geojson", "json", "gpkg", "kml"])
+            if files:
+                key = tuple((f.name, f.size) for f in files)
+                if ss.get("bnd_key") != key:
+                    try:
+                        gdf, note = C.read_vector_upload(files)
+                        ss.boundary_gdf = C.boundary_from_upload(gdf)
+                        op = C.outlet_from_upload(gdf)
+                        if op:
+                            ss.outlet_pt = op
+                        if note:
+                            st.warning(note)
+                    except Exception as e:  # noqa: BLE001
+                        st.error(f"Could not read the upload: {e}")
+                    ss.bnd_key = key
+                    ss.map_version += 1
+                    st.rerun(scope="fragment")
+            if ss.boundary_gdf is not None:
+                st.caption("Optional: click 📍 on the map or type an outlet below; otherwise the lowest main-river cell "
+                           "inside your boundary is used.")
+                c1, c2, c3 = st.columns([1, 1, 0.7])
+                la = c1.number_input("Outlet latitude (°N)", 6.0, 37.5, value=None, format="%.4f", key="bo_lat")
+                lo = c2.number_input("Outlet longitude (°E)", 68.0, 98.0, value=None, format="%.4f", key="bo_lon")
+                c3.write("")
+                if c3.button("Use this outlet", width="stretch", key="bo_use") and la is not None and lo is not None:
+                    ss.outlet_pt = (lo, la)
+                    ss.map_version += 1
+                    st.rerun(scope="fragment")
+        ready = (ss.boundary_gdf is not None) if mode == "boundary" else (ss.outlet_pt is not None)
+        if ss.outlet_pt is not None and mode != "boundary":
+            st.markdown(f"<div class='hint'>Outlet: <b>{ss.outlet_pt[1]:.4f} N, {ss.outlet_pt[0]:.4f} E</b></div>",
+                        unsafe_allow_html=True)
+        c0, c1, c2, c3, c4 = st.columns([1.4, 1, 1, 0.9, 0.9])
+        ss.kyc_name = c0.text_input("Catchment name", value=ss.get("kyc_name", "My catchment"))
+        snap_m = c1.number_input("Look for the river within (m)", 90, 10000, 1000, step=100,
+                                 help="The outlet moves to the cell with the largest drainage area within this distance.",
+                                 disabled=mode == "boundary")
+        max_km = c2.number_input("Largest search square (km)", 50, 400, 300, step=50, disabled=mode == "boundary",
+                                 help="The search starts with a 50 km square and doubles until the whole catchment fits.")
+        fine = c3.toggle("Sharp 30 m boundary", value=True, disabled=mode == "boundary",
+                         help="Finds the catchment at 90 m, then again at 30 m for a sharper outline.")
+        burn = c4.toggle("Burn in rivers", value=True,
+                         help="Lowers the DEM by 10 m along India's 110 major rivers so flow follows the real river.")
+        label = "🌊 Delineate the catchment" if mode != "boundary" else "🌊 Use this boundary"
+        if st.button(label, type="primary", width="stretch", disabled=not ready):
+            box = st.empty()
+            trk = Tracker([("trace", "Delineating", 45 if mode != "boundary" else 30)], box)
+            try:
+                if mode == "boundary":
+                    new = C.from_polygon(ss.boundary_gdf, ss.outlet_pt, progress=trk.text("trace"), burn_rivers=burn)
+                else:
+                    new = C.trace_outlet(ss.outlet_pt[0], ss.outlet_pt[1], progress=trk.text("trace"),
+                                         max_km=max_km / 2, snap_m=float(snap_m), fine=fine, burn_rivers=burn)
+                new.name = ss.kyc_name or "My catchment"
+                total, _ = trk.done()
+                ss.ct = new
+                reset_results()
+                ss.trace_msg = ("warning" if new.warnings else "success",
+                                f"Delineated {new.area_km2:,.1f} km² at {new.grid.res:.0f} m in {took(total)}. The outlet "
+                                f"moved {new.snap_distance_m:,.0f} m onto the main river. " + " ".join(new.warnings))
+                ss.map_version += 1
+                st.rerun()
+            except Exception as err:  # noqa: BLE001
+                box.empty()
+                st.error(f"Could not delineate the catchment: {err}")
+        return
+    # --- the delineation suite ---
+    msg = ss.pop("trace_msg", None)
+    if msg:
+        getattr(st, msg[0])(msg[1])
+    st.markdown(f"<div class='hint'><b>{ct.name}</b> · outlet {ct.outlet[1]:.4f} N, {ct.outlet[0]:.4f} E · "
+                f"{ct.grid.res:.0f} m cells · {ct.method}</div>", unsafe_allow_html=True)
     choices = C.threshold_choices(ct)
     if ct.stream_threshold_km2 not in choices:
         choices = sorted(set(choices) | {ct.stream_threshold_km2})
     counts = {v: C.estimate_subbasin_count(ct, v) for v in choices}
-    thr = st.select_slider("Stream threshold", options=choices, value=ct.stream_threshold_km2,
-                           format_func=lambda v: f"{v:g} km² → about {counts[v]} subbasins")
-    if thr != ct.stream_threshold_km2:
-        if counts[thr] > C.MAX_SUBBASINS:
-            st.error(f"That gives about {counts[thr]} subbasins; the most this app makes is {C.MAX_SUBBASINS}. "
-                     "Choose a bigger threshold.")
+    new = st.select_slider("Stream threshold (km²): a stream starts where at least this much land drains to it. "
+                           "Left = more, smaller subbasins; right = fewer, bigger ones.", options=choices,
+                           value=ct.stream_threshold_km2, format_func=lambda v: f"{v:g} km² · about {counts[v]} subbasins",
+                           key=f"thr_{id(ct)}")
+    if new != ct.stream_threshold_km2:
+        if counts[new] > C.MAX_SUBBASINS:
+            st.error(f"About {counts[new]} subbasins: the most this app makes is {C.MAX_SUBBASINS}. Choose a bigger threshold.")
         else:
             with st.spinner("Drawing streams and subbasins…"):
-                C.set_threshold(ct, thr)
-            ss.res, ss.pdf, ss.paragraph = {}, None, ""
+                C.set_threshold(ct, new)
+            reset_results()
+            ss.map_version += 1
             st.rerun()
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Subbasins", len(ct.sub_table))
-    c2.metric("Stream segments", len(ct.stream_lines))
-    c3.metric("Highest stream order", int(ct.order.max()))
-    catchment_map(ct, key="step2")
-    with st.expander(f"Subbasin table ({len(ct.sub_table)} subbasins)"):
-        st.dataframe(ct.sub_table, width="stretch", hide_index=True)
+    nums, vals = C.catchment_numbers(ct)
+    k = st.columns(5)
+    k[0].metric("Catchment area", f"{ct.area_km2:,.1f} km²")
+    k[1].metric("Subbasins", f"{len(ct.sub_table)}")
+    k[2].metric("Stream segments", f"{len(ct.stream_lines)}")
+    k[3].metric("Longest flow path", f"{vals['Longest flow path']:,.1f} km")
+    k[4].metric("Time of concentration", f"{vals['Time of concentration']:,.1f} h", help="Kirpich (1940).")
+    t1, t2 = st.tabs(["Subbasins", "Catchment numbers"])
+    with t1:
+        st.dataframe(ct.sub_table, hide_index=True, width="stretch", height=260)
+        st.caption("Numbered from the outlet (1) upstream. 'Flows into' is the subbasin downstream (0 = the outlet).")
+    with t2:
+        st.dataframe(nums, hide_index=True, width="stretch", height=260)
+    c1, c2 = st.columns([3, 1])
+    from kyc import report
+    c1.download_button(f"⬇️ Download the delineation ({len(ct.sub_table)} subbasins): QSWAT-ready shapefiles, GeoTIFF "
+                       "grids, tables and GeoJSON", report.gis_zip(ct, {}), file_name=f"{ct.name} delineation.zip",
+                       mime="application/zip", width="stretch", type="primary", key=f"dl_delin_{ct.stream_threshold_km2}")
+    if c2.button("Start again with a new outlet", width="stretch"):
+        ss.ct, ss.outlet_pt, ss.boundary_gdf = None, None, None
+        reset_results()
+        ss.map_version += 1
+        st.rerun()
 
-    # ------------------------------------------------------------------------
-    # Step 3
-    # ------------------------------------------------------------------------
-    st.header("Step 3. Make the report")
-    kind = st.radio("Report", ["Quick (about 1–2 minutes)", "Full (a few minutes more)", "Choose parts myself"],
-                    horizontal=True,
-                    help="Quick: terrain, subbasins, 10 years of IMD weather, land cover, soil and dams. "
-                         "Full adds 30-year trends and drought, crops from NDVI, the water balance, erosion, "
-                         "land cover change and population.")
-    if kind.startswith("Quick"):
+
+area_section()
+ct = ss.ct
+
+# ---------------------------------------------------------------------------
+# Step ②: the report
+# ---------------------------------------------------------------------------
+if ct is not None:
+    step_title("②", "The report", "choose how much to analyse")
+    kind = st.segmented_control("Report", ["⚡ Quick (1–2 minutes)", "🔬 Full (a few minutes more)", "🧩 Choose parts"],
+                                default="⚡ Quick (1–2 minutes)", key="rep_kind", label_visibility="collapsed")
+    kind = kind or "⚡ Quick (1–2 minutes)"
+    full = "Full" in kind
+    if "Quick" in kind:
         chosen = list(QUICK)
-        st.caption("Parts: " + ", ".join(chosen))
-    elif kind.startswith("Full"):
+        st.markdown("<div class='hint'>Terrain, subbasins, 10 years of IMD weather (both grids, every subbasin), land "
+                    "cover, soil, dams and water bodies.</div>", unsafe_allow_html=True)
+    elif full:
         chosen = list(FULL)
-        st.caption("Parts: " + ", ".join(chosen))
+        st.markdown("<div class='hint'>Everything: adds 30-year weather, crops from NDVI, the water balance, erosion, "
+                    "land cover change and population.</div>", unsafe_allow_html=True)
     else:
         cols = st.columns(3)
         chosen = [m for i, m in enumerate(FULL) if cols[i % 3].checkbox(m, value=m in QUICK, help=HELP[m], key=f"m_{m}")]
-    full = kind.startswith("Full")
-    with st.expander("Settings and your own data", expanded=False):
+    with st.expander("Settings and your own data"):
         c1, c2 = st.columns(2)
         y0, y1 = c1.slider("Weather period", 1981, LAST_YEAR, (LAST_YEAR - (29 if full else 9), LAST_YEAR),
-                           help="IMD rainfall and temperature, with NASA POWER humidity, wind and sunshine "
-                                "(NASA POWER starts in 1981). Each IMD year is downloaded once and kept on the server.")
-        nd0, nd1 = c2.slider("Greenness (NDVI) years", 2001, LAST_YEAR, (LAST_YEAR - 2, LAST_YEAR),
-                             help="Each year adds about 23 MODIS scenes to read.")
-        st.markdown("**Your own layers** (optional): gauges, dams, canals, wells, project points… Each file is one "
-                    "layer: a zipped shapefile, GeoJSON, KML, GeoPackage or a CSV with Latitude and Longitude.")
-        lay_files = st.file_uploader("Your layers", accept_multiple_files=True,
-                                     type=["zip", "geojson", "json", "kml", "gpkg", "csv"], label_visibility="collapsed")
-        flow_file = st.file_uploader("Daily streamflow (optional): CSV with Date and Discharge in m³/s", type=["csv"])
-    if st.button("Make the report", type="primary", disabled=not chosen):
+                           help="IMD rainfall and temperature with NASA POWER humidity, wind and sunshine (NASA POWER starts "
+                                "in 1981). Each IMD year is downloaded once and kept on the server, so repeat runs are fast.")
+        nd0, nd1 = c2.slider("Greenness (NDVI) years", 2001, LAST_YEAR, (LAST_YEAR - 2, LAST_YEAR))
+        st.markdown("**Your own layers** (optional): gauges, dams, canals, wells, project points. Each file is one layer: "
+                    "a zipped shapefile, GeoJSON, KML, GeoPackage or a CSV with Latitude and Longitude.")
+        lay_files = st.file_uploader("Your layers", accept_multiple_files=True, label_visibility="collapsed",
+                                     type=["zip", "geojson", "json", "kml", "gpkg", "csv"])
+        flow_file = st.file_uploader("Daily streamflow (optional): CSV with Date and Discharge in m³/s. You can also add it "
+                                     "later in the Streamflow Lab.", type=["csv"])
+    if st.button("📊 Make the report", type="primary", width="stretch", disabled=not chosen):
         from kyc import terrain, subbasins, meteo, hydro, landcover, soil, erosion, water, context, layers
-        res = {}
-        ss.pdf, ss.paragraph = None, ""
+        from kyc import streamflow as Fl
+        reset_results()
         uploads = []
         for f in lay_files or []:
             try:
@@ -317,13 +526,12 @@ if ct is not None:
                 uploads.append((os.path.splitext(f.name)[0].replace("_", " "), g))
             except Exception as e:  # noqa: BLE001
                 st.error(f"{f.name}: {e}")
-        flow = None
         if flow_file is not None:
             try:
-                flow = hydro.read_flow_csv(flow_file)
+                ss.flow, _ = Fl.read_flow(flow_file)
+                ss.pop("fl_raw", None)
             except Exception as e:  # noqa: BLE001
                 st.error(f"Could not read the streamflow file: {e}")
-        ss.flow = flow
         need = set(chosen)
         if "Hydrology and water balance" in need:
             need |= {"Meteorology", "Land use and land cover", "Soil"}
@@ -337,11 +545,13 @@ if ct is not None:
                  "Dams, reservoirs and irrigation", "Crops and irrigation", "Soil", "Hydrology and water balance",
                  "Erosion and hazards", "Context", "Your own layers"]
         steps = [m for m in order if m in need]
-        bar = st.progress(0.0, text="Starting…")
-        log = st.empty()
-        say = lambda t: log.caption(t)  # noqa: E731
-        for i, mod in enumerate(steps):
-            bar.progress(i / len(steps), text=f"{mod} ({i + 1} of {len(steps)})")
+        wmul = (y1 - y0 + 1) / 10
+        box = st.empty()
+        trk = Tracker([(m, m, WEIGHTS[m] * (wmul if m == "Meteorology" else 1)) for m in steps], box)
+        res = {}
+        for mod in steps:
+            say = trk.text(mod)
+            say("starting")
             h = ModuleResult(mod)
             if mod == "Terrain and shape":
                 r = safe_run(h, mod, terrain.run, ct)
@@ -351,8 +561,7 @@ if ct is not None:
                 tr = res.get("Terrain and shape")
 
                 def _met():
-                    daily, info = meteo.get_daily(ct, y0, y1, progress=say,
-                                                  elev=tr.extra.get("mean_elev") if tr else None,
+                    daily, info = meteo.get_daily(ct, y0, y1, progress=say, elev=tr.extra.get("mean_elev") if tr else None,
                                                   power_cells=4 if full else 1)
                     return meteo.run(ct, daily, info)
                 r = safe_run(h, mod, _met)
@@ -368,280 +577,228 @@ if ct is not None:
                 r = safe_run(h, mod, soil.run, ct, progress=say)
             elif mod == "Hydrology and water balance":
                 r = safe_run(h, mod, hydro.run, ct, res.get("Meteorology"), res.get("Land use and land cover"),
-                             res.get("Soil"), flow, progress=say)
+                             res.get("Soil"), None, progress=say)
             elif mod == "Erosion and hazards":
-                r = safe_run(h, mod, erosion.run, ct, res.get("Meteorology"), res.get("Soil"),
-                             res.get("Crops and irrigation"), res.get("Land use and land cover"),
-                             res.get("Terrain and shape"))
+                r = safe_run(h, mod, erosion.run, ct, res.get("Meteorology"), res.get("Soil"), res.get("Crops and irrigation"),
+                             res.get("Land use and land cover"), res.get("Terrain and shape"))
             elif mod == "Context":
                 r = safe_run(h, mod, context.run, ct, res.get("Dams, reservoirs and irrigation"), progress=say)
             else:
                 r = safe_run(h, mod, layers.run, ct, uploads)
             res[mod] = r if r is not None else h
+        total, times = trk.done()
+        ss.timing = (total, times)
         ss.res = {m: res[m] for m in MODULES if m in res}
-        bar.progress(1.0, text="Done")
-        log.empty()
         from kyc.report import study_area_paragraph
         try:
             ss.paragraph = study_area_paragraph(ct, ss.res)
         except Exception as e:  # noqa: BLE001
             ss.paragraph = f"(Could not write the paragraph: {e})"
+        st.rerun()
 
 
-# ----------------------------------------------------------------------------
-# Analysis tab
-# ----------------------------------------------------------------------------
-def analysis_tab(res):
-    from kyc import analysis as A
-    st.subheader("Explore the data your own way")
-    st.write("Pick a data set and the variables, then look at them in different ways. Everything here can be "
-             "downloaded as a table.")
-    sources = {}
-    met = res.get("Meteorology")
-    if met is not None and "Daily data" in met.tables:
-        d = met.tables["Daily data"].copy()
-        d.index = pd.to_datetime(d.pop("Date"))
-        sources["Daily weather of the catchment"] = d.select_dtypes("number")
-        if met.extra.get("sub_rain") is not None:
-            sr = met.extra["sub_rain"].copy()
-            sr.columns = [f"{c} rainfall (mm)" for c in sr.columns]
-            sources["Daily IMD rainfall of each subbasin"] = sr
-    cr = res.get("Crops and irrigation")
-    if cr is not None and "NDVI time series (MODIS 250 m)" in cr.tables:
-        n = cr.tables["NDVI time series (MODIS 250 m)"].copy()
-        n.index = pd.to_datetime(n.pop("Date"))
-        sources["Greenness (NDVI, every 16 days)"] = n
-    hy = res.get("Hydrology and water balance")
-    if hy is not None and "Yearly water balance" in hy.tables:
-        w = hy.tables["Yearly water balance"].copy()
-        w.index = pd.to_datetime(w.pop("Year").astype(int).astype(str) + "-01-01")
-        sources["Yearly water balance"] = w
-    if ss.flow is not None:
-        sources["Your streamflow (m³/s)"] = ss.flow.to_frame("Discharge (m³/s)")
-    up = st.file_uploader("Or analyse your own time series: a CSV with a date column and number columns",
-                          type=["csv"], key="an_upload")
-    if up is not None:
-        try:
-            sources["Your own time series"] = A.read_series_csv(up)
-        except Exception as e:  # noqa: BLE001
-            st.error(f"Could not read the file: {e}")
-    if not sources:
-        st.info("Run a report with Meteorology (or upload a time series above) to analyse data here.")
+# ---------------------------------------------------------------------------
+# Step ③: results
+# ---------------------------------------------------------------------------
+def maps_section(ct, res):
+    from kyc import maps as MP
+    specs = {}
+    for mod, r in res.items():
+        for title, spec in getattr(r, "rasters", {}).items():
+            specs[f"{mod} · {title}"] = spec
+    if not specs:
+        st.info("No maps yet.")
         return
-    c1, c2 = st.columns([1, 2])
-    src = c1.selectbox("Data set", list(sources))
-    df = sources[src]
-    cols = list(df.columns)
-    default = [c for c in cols if "Rainfall" in c][:1] or cols[:1]
-    var = c2.multiselect("Variables (up to 6)", cols, default=default, max_selections=6)
-    if not var:
-        st.info("Choose at least one variable.")
-        return
-    yrs = sorted(set(df.index.year))
-    c1, c2, c3 = st.columns(3)
-    if len(yrs) > 1:
-        ya, yb = c1.select_slider("Period", options=yrs, value=(yrs[0], yrs[-1]))
-    else:
-        ya = yb = yrs[0]
-    step = c2.selectbox("Time step", ["As it is", "Monthly", "Seasonal (each year)", "Yearly"],
-                        index=1 if src.startswith("Daily") else 0)
-    view = c3.selectbox("View", ["Time series", "Average year (month by month)", "Box plot by month",
-                                 "Exceedance (duration) curve", "Difference from the average (anomaly)",
-                                 "Trend test (yearly)", "Moving average", "Relationship between two variables",
-                                 "Double mass curve"])
-    d = df.loc[(df.index.year >= ya) & (df.index.year <= yb), var]
-    agg = A.aggregate(d, step)
-    st.caption("Amounts in mm (rainfall, PET, runoff) are added up over each time step; everything else is averaged.")
-
-    def long(frame, xname):
-        f = frame.copy()
-        f.index.name = xname
-        return f.reset_index().melt(xname, var_name="Variable", value_name="Value")
-
-    xname = "Season" if step.startswith("Seasonal") else "Date"
-    out = agg
-    if view == "Time series":
-        lf = long(agg, xname)
-        x = alt.X(f"{xname}:{'N' if xname == 'Season' else 'T'}", title=xname)
-        mark = alt.Chart(lf).mark_bar() if (step in ("Yearly", "Monthly") and len(var) == 1 and any(A.is_total(v) for v in var)) \
-            else alt.Chart(lf).mark_line(point=len(lf) < 200)
-        st.altair_chart(mark.encode(x, alt.Y("Value:Q"), alt.Color("Variable:N"),
-                                    tooltip=[xname, "Variable", alt.Tooltip("Value:Q", format=",.2f")]).interactive(),
-                        width="stretch")
-    elif view == "Average year (month by month)":
-        out = A.average_year(d)
-        lf = out.reset_index().melt("Month", var_name="Variable", value_name="Value")
-        st.altair_chart(alt.Chart(lf).mark_line(point=True).encode(
-            alt.X("Month:N", sort=A.MONTHS), alt.Y("Value:Q"), alt.Color("Variable:N"),
-            tooltip=["Month", "Variable", alt.Tooltip("Value:Q", format=",.2f")]), width="stretch")
-    elif view == "Box plot by month":
-        m = A.aggregate(d, "Monthly") if step == "As it is" and src.startswith("Daily") else agg
-        lf = m.copy()
-        lf["Month"] = [A.MONTHS[i - 1] for i in lf.index.month]
-        lf = lf.melt("Month", var_name="Variable", value_name="Value")
-        st.altair_chart(alt.Chart(lf).mark_boxplot().encode(alt.X("Month:N", sort=A.MONTHS), alt.Y("Value:Q"),
-                                                            alt.Color("Variable:N"), alt.XOffset("Variable:N")),
-                        width="stretch")
-        out = m
-    elif view == "Exceedance (duration) curve":
-        out = A.exceedance(agg)
-        log_y = st.checkbox("Log scale", value=False)
-        st.altair_chart(alt.Chart(out).mark_line().encode(
-            alt.X("Percent of time exceeded:Q"),
-            alt.Y("Value:Q", scale=alt.Scale(type="symlog") if log_y else alt.Scale()),
-            alt.Color("Variable:N")).interactive(), width="stretch")
-    elif view == "Difference from the average (anomaly)":
-        out = A.anomalies(agg)
-        lf = long(out, xname)
-        lf["Sign"] = np.where(lf["Value"] >= 0, "Above average", "Below average")
-        st.altair_chart(alt.Chart(lf).mark_bar().encode(
-            alt.X(f"{xname}:{'N' if xname == 'Season' else 'T'}"), alt.Y("Value:Q"),
-            alt.Color("Sign:N", scale=alt.Scale(range=["#2166ac", "#b2182b"])), alt.Row("Variable:N")),
-            width="stretch")
-    elif view == "Trend test (yearly)":
-        tab, lines = A.trend(d)
-        st.dataframe(tab, width="stretch", hide_index=True)
-        if len(lines):
-            base = alt.Chart(lines).encode(alt.X("Year:O"))
-            st.altair_chart(alt.layer(base.mark_bar(opacity=0.6).encode(alt.Y("Value:Q")),
-                                      base.mark_line(color="#b2182b").encode(alt.Y("Trend line:Q"))).facet(
-                row="Variable:N").resolve_scale(y="independent"), width="stretch")
-        st.caption("Mann-Kendall test at the 5 % level; the red line is Sen's slope through the median.")
-        out = tab
-    elif view == "Moving average":
-        w = st.slider("Window (number of time steps)", 2, 60, 12 if step == "Monthly" else 5)
-        ma = A.moving_average(agg, w)
-        lf = long(agg, xname).assign(Kind="Values")
-        lm = long(ma, xname).assign(Kind=f"Moving average ({w})")
-        st.altair_chart(alt.Chart(pd.concat([lf, lm])).mark_line().encode(
-            alt.X(f"{xname}:{'N' if xname == 'Season' else 'T'}"), alt.Y("Value:Q"), alt.Color("Variable:N"),
-            alt.StrokeDash("Kind:N")).interactive(), width="stretch")
-        out = ma
-    elif view in ("Relationship between two variables", "Double mass curve"):
-        if len(var) < 2:
-            st.info("Choose two variables above.")
-            return
-        a, b = var[0], var[1]
-        if view.startswith("Relationship"):
-            pairs, stt = A.relationship(agg, a, b)
-            st.altair_chart(alt.Chart(pairs.reset_index(drop=True)).mark_circle(opacity=0.6).encode(
-                alt.X(f"{a}:Q"), alt.Y(f"{b}:Q")) + alt.Chart(pairs.reset_index(drop=True)).transform_regression(
-                a, b).mark_line(color="#b2182b").encode(alt.X(f"{a}:Q"), alt.Y(f"{b}:Q")), width="stretch")
-            st.dataframe(pd.DataFrame([stt]), width="stretch", hide_index=True)
-            out = pairs
+    c1, c2, c3 = st.columns([2.2, 1, 1.3])
+    names = list(specs)
+    default = next((i for i, n in enumerate(names) if "Elevation" in n), 0)
+    pick = c1.selectbox("Map", names, index=default, key="mp_pick")
+    opacity = c2.slider("Opacity", 0.1, 1.0, 0.8, 0.05, key="mp_op")
+    base = c3.selectbox("Base map", ["Light map", "Satellite", "Street map", "Topographic", "Dark map"], key="mp_base")
+    o1, o2, o3, o4 = st.columns(4)
+    show_sub = o1.toggle("Subbasins", value=False, key="mp_sub")
+    show_str = o2.toggle("Streams", value=True, key="mp_str")
+    shade = o3.toggle("Hill shading", value="Elevation" in pick, key=f"mp_shade_{pick}",
+                      help="Shades the map by the terrain so hills and valleys stand out.")
+    imd = o4.selectbox("IMD cells", ["Off", "Rainfall 0.25°", "Temperature 1°"], key="mp_imd")
+    spec = specs[pick]
+    key = (pick, shade)
+    cache = ss.setdefault("overlays", {})
+    if key not in cache:
+        with st.spinner("Drawing the map…"):
+            cache[key] = MP.overlay(spec, shade=shade)
+    url, bounds = cache[key]
+    b = ct.boundary.total_bounds
+    m = folium.Map(location=[(b[1] + b[3]) / 2, (b[0] + b[2]) / 2], zoom_start=9, tiles=None, control_scale=True)
+    base_layer(m, base)
+    folium.raster_layers.ImageOverlay(url, bounds=bounds, opacity=opacity, name=spec["title"]).add_to(m)
+    if imd != "Off":
+        met = res.get("Meteorology")
+        rimd = met.extra.get("imd_result") if met else None
+        var = "rain" if imd.startswith("Rain") else "tmax"
+        cm = rimd.cell_means.get(("Catchment", var)) if rimd is not None else None
+        if cm is not None:
+            import branca.colormap as bcm
+            from kyc import ui_weather as UW, imdp_charts as CH
+            vc = cm.columns[-1]
+            ok = cm[cm["Has data"]].dropna(subset=[vc])
+            cmap = bcm.LinearColormap(CH.BLUE_RAMP if var == "rain" else CH.ORANGE_RAMP, vmin=ok[vc].min(),
+                                      vmax=max(ok[vc].max(), ok[vc].min() + 1), caption=vc)
+            folium.GeoJson(UW._cells_layer(cm, var, vc, cmap), name="IMD cells",
+                           style_function=lambda f: {"color": "#ffffff", "weight": 1, "fillColor": f["properties"]["fill"],
+                                                     "fillOpacity": 0.55}, tooltip=folium.GeoJsonTooltip(fields=["tip"], labels=False)).add_to(m)
+            cmap.add_to(m)
         else:
-            out = A.double_mass(agg, a, b)
-            st.altair_chart(alt.Chart(out).mark_line(point=len(out) < 100).encode(
-                alt.X(f"Cumulative {a}:Q"), alt.Y(f"Cumulative {b}:Q"), tooltip=["Date"]), width="stretch")
-            st.caption("A straight line means the two records agree over time; a bend shows when one of them changed.")
-    st.markdown("**Statistics for the chosen period and time step**")
-    st.dataframe(A.stats_table(agg), width="stretch", hide_index=True)
-    st.download_button("Download the data behind this view (CSV)",
-                       (out if isinstance(out, pd.DataFrame) else agg).to_csv().encode("utf-8-sig"),
-                       file_name=f"{src} - {view}.csv", mime="text/csv")
+            st.caption("IMD cells appear after the Meteorology part has run.")
+    add_catchment(m, ct, base in ("Satellite", "Dark map"), subbasins=show_sub, streams=show_str)
+    Fullscreen(position="topleft").add_to(m)
+    MousePosition(position="bottomleft", separator=" N,  ", num_digits=4, prefix="").add_to(m)
+    folium.LayerControl(collapsed=True).add_to(m)
+    m.fit_bounds([[b[1], b[0]], [b[3], b[2]]])
+    st_folium(m, key=f"mp_{pick}_{shade}_{base}_{show_sub}_{show_str}_{imd}_{opacity}", height=560,
+              use_container_width=True, returned_objects=[])
+    st.markdown(MP.legend_html(spec), unsafe_allow_html=True)
+    d1, d2 = st.columns(2)
+    d1.download_button("⬇️ This map as a GeoTIFF", MP.geotiff_bytes(spec), file_name=f"{spec['title']}.tif",
+                       mime="image/tiff", width="stretch")
+    d2.download_button("⬇️ Its QGIS style (.qml, keep it next to the .tif)", MP.qml(spec).encode(),
+                       file_name=f"{spec['title']}.qml", mime="text/xml", width="stretch")
+    st.caption(f"{len(specs)} maps. Each one is drawn from the report's data, at up to 1,200 cells on a side.")
 
 
-# ----------------------------------------------------------------------------
-# Step 4: results
-# ----------------------------------------------------------------------------
-res = ss.res
-if ct is not None and res:
-    st.header("Step 4. Results")
-    tabs = st.tabs(["Overview"] + list(res) + ["Analysis", "Downloads", "Limits"])
-    with tabs[0]:
-        st.subheader(ct.name)
-        pick = {"Terrain and shape": ["Area", "Mean elevation", "Mean slope", "Highest stream order", "Drainage density"],
-                "Subbasins and streams": ["Number of subbasins"],
-                "Meteorology": ["Mean yearly rainfall", "Monsoon (Jun–Sep) share", "Mean temperature", "Aridity index (P / PET)"],
-                "Hydrology and water balance": ["Mean actual ET (MODIS)", "Area-weighted curve number (AMC II)",
-                                                "Baseflow index (Lyne-Hollick)"],
-                "Land use and land cover": ["Main land cover", "Cropland share", "Built-up share"],
-                "Crops and irrigation": ["Cropping intensity (estimated)", "Likely irrigated cropland"],
-                "Soil": ["Main soil texture", "Main hydrologic soil group"],
-                "Erosion and hazards": ["Mean soil loss (RUSLE)"],
-                "Dams, reservoirs and irrigation": ["Large dams (NRLD)", "Reservoirs", "Canal length"],
-                "Context": ["Districts", "Population (WorldPop 2020)"]}
-        sel = {n: res[mod].metrics[n] for mod, names in pick.items() if mod in res for n in names
-               if n in res[mod].metrics}
-        show_metrics(sel)
+def module_section(mod, r):
+    if r.metrics:
+        show_metrics(r.metrics)
+    for e in r.errors:
+        st.warning(e)
+    for n in r.notes:
+        st.info(n)
+    figs = list(r.figures.items())
+    for i in range(0, len(figs), 2):
+        cols = st.columns(2)
+        for col, (t, png) in zip(cols, figs[i:i + 2]):
+            col.image(png, caption=t, width="stretch")
+    for t, df in r.tables.items():
+        with st.expander(t, expanded=t in ("Morphometric parameters", "Subbasin table", "ESA WorldCover 2021 land cover",
+                                           "Soil properties (area summary)")):
+            st.dataframe(df, width="stretch", hide_index=True)
+            st.download_button("Download this table (CSV)", df.to_csv(index=False).encode("utf-8-sig"),
+                               file_name=f"{t}.csv", mime="text/csv", key=f"dl_{mod}_{t}")
+
+
+def overview_section(ct, res):
+    st.subheader(ct.name)
+    if ss.timing:
+        total, times = ss.timing
+        st.markdown(f"<div class='hint'>Report made in <b>{took(total)}</b> · "
+                    + " · ".join(f"{k}: {took(v)}" for k, v in times.items()) + "</div>", unsafe_allow_html=True)
+    pick = {"Terrain and shape": ["Area", "Mean elevation", "Mean slope", "Highest stream order", "Drainage density"],
+            "Subbasins and streams": ["Number of subbasins"],
+            "Meteorology": ["Mean yearly rainfall", "Monsoon (Jun–Sep) share", "Mean temperature", "Aridity index (P / PET)"],
+            "Hydrology and water balance": ["Mean actual ET (MODIS)", "Area-weighted curve number (AMC II)"],
+            "Land use and land cover": ["Main land cover", "Cropland share", "Built-up share"],
+            "Crops and irrigation": ["Cropping intensity (estimated)", "Likely irrigated cropland"],
+            "Soil": ["Main soil texture", "Main hydrologic soil group"],
+            "Erosion and hazards": ["Mean soil loss (RUSLE)"],
+            "Dams, reservoirs and irrigation": ["Large dams (NRLD)", "Reservoirs", "Canal length"],
+            "Context": ["Districts", "Population (WorldPop 2020)"]}
+    show_metrics({n: res[m].metrics[n] for m, names in pick.items() if m in res for n in names if n in res[m].metrics})
+    st.subheader("Study area paragraph (auto-written)")
+    st.caption("Ready to paste into a thesis or paper. Please read and check it first.")
+    st.text_area("Paragraph", ss.paragraph, height=200, label_visibility="collapsed")
+    errs = [(m, e) for m, r in res.items() for e in r.errors]
+    if errs:
+        with st.expander(f"{len(errs)} part(s) had problems (click to see)"):
+            for m, e in errs:
+                st.markdown(f"- **{m}**: {e}")
+
+
+def downloads_section(ct, res):
+    from kyc import report, maps as MP
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown("**📄 PDF report**")
+        if st.button("Prepare the PDF report", width="stretch"):
+            with st.spinner("Building the PDF…"):
+                try:
+                    ss.pdf = report.pdf_bytes(ct, res, ss.paragraph, list(res))
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"PDF failed: {e}")
+        if ss.pdf:
+            st.download_button("⬇️ Download PDF", ss.pdf, file_name=f"{ct.name} - Know Your Catchment report.pdf",
+                               mime="application/pdf", type="primary", width="stretch")
+    with c2:
+        st.markdown("**📊 Excel workbook (all tables)**")
+        st.download_button("⬇️ Download Excel", report.excel_bytes(ct, res), file_name=f"{ct.name} - tables.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+    with c3:
+        st.markdown("**🗺️ GIS files**")
+        st.download_button("⬇️ Shapefiles and grids (QSWAT-ready)", report.gis_zip(ct, res), file_name=f"{ct.name} - GIS.zip",
+                           mime="application/zip", width="stretch")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown("**🎨 Every map for QGIS** (GeoTIFF + style)")
+        st.download_button("⬇️ Maps for QGIS", MP.maps_zip(res), file_name=f"{ct.name} - maps for QGIS.zip",
+                           mime="application/zip", width="stretch")
+    with c2:
+        st.markdown("**🌍 Google Earth**")
         layers = {}
         for mod in ("Dams, reservoirs and irrigation", "Your own layers"):
             if mod in res:
                 layers.update(res[mod].layers)
-        catchment_map(ct, layers, show_subbasins=False, key="overview")
-        st.subheader("Study area paragraph (auto-written)")
-        st.caption("Ready to paste into a thesis or paper. Please read and check it first.")
-        st.text_area("Paragraph", ss.paragraph, height=220, label_visibility="collapsed")
-        errs = [(m, e) for m, r in res.items() for e in r.errors]
-        if errs:
-            with st.expander(f"{len(errs)} part(s) had problems (click to see)"):
-                for m, e in errs:
-                    st.markdown(f"- **{m}**: {e}")
-    for tab, (mod, r) in zip(tabs[1:], res.items()):
-        with tab:
-            if r.metrics:
-                show_metrics(r.metrics)
-            for e in r.errors:
-                st.warning(e)
-            for n in r.notes:
-                st.info(n)
-            figs = list(r.figures.items())
-            for i in range(0, len(figs), 2):
-                cols = st.columns(2)
-                for col, (t, png) in zip(cols, figs[i:i + 2]):
-                    col.image(png, caption=t, width="stretch")
-            for t, df in r.tables.items():
-                with st.expander(t, expanded=t in ("Morphometric parameters", "Subbasin table",
-                                                   "ESA WorldCover 2021 land cover", "Soil properties (area summary)")):
-                    st.dataframe(df, width="stretch", hide_index=True)
-                    st.download_button("Download this table (CSV)", df.to_csv(index=False).encode("utf-8-sig"),
-                                       file_name=f"{t}.csv", mime="text/csv", key=f"dl_{mod}_{t}")
-    with tabs[-3]:
-        analysis_tab(res)
-    with tabs[-2]:
-        from kyc import report
-        st.subheader("Download everything")
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            st.markdown("**PDF report**")
-            if st.button("Prepare the PDF report"):
-                with st.spinner("Building the PDF…"):
-                    try:
-                        ss.pdf = report.pdf_bytes(ct, res, ss.paragraph, list(res))
-                    except Exception as e:  # noqa: BLE001
-                        st.error(f"PDF failed: {e}")
-            if ss.pdf:
-                st.download_button("Download PDF", ss.pdf, file_name=f"{ct.name} - Know Your Catchment report.pdf",
-                                   mime="application/pdf", type="primary")
-        with c2:
-            st.markdown("**Excel workbook (all tables)**")
-            try:
-                st.download_button("Download Excel", report.excel_bytes(ct, res), file_name=f"{ct.name} - tables.xlsx",
-                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            except Exception as e:  # noqa: BLE001
-                st.error(f"Excel failed: {e}")
-        with c3:
-            st.markdown("**GIS files (QSWAT-ready shapefiles, GeoJSON, rasters)**")
-            try:
-                st.download_button("Download GIS zip", report.gis_zip(ct, res), file_name=f"{ct.name} - GIS files.zip",
-                                   mime="application/zip")
-            except Exception as e:  # noqa: BLE001
-                st.error(f"GIS export failed: {e}")
+        st.download_button("⬇️ KMZ for Google Earth", MP.kmz_bytes(ct, layers), file_name=f"{ct.name}.kmz",
+                           mime="application/vnd.google-earth.kmz", width="stretch")
+    with c3:
         if "Meteorology" in res and "Daily data" in res["Meteorology"].tables:
-            st.download_button("Download daily weather (CSV)",
-                               res["Meteorology"].tables["Daily data"].to_csv(index=False).encode("utf-8-sig"),
-                               file_name=f"{ct.name} - daily weather.csv", mime="text/csv")
-        st.subheader("Methods paragraph")
-        st.text_area("Methods", report.methods_paragraph(ct), height=110, label_visibility="collapsed")
-        st.subheader("Data sources to cite")
-        for mod in res:
-            for c in report.DATA_CITATIONS.get(mod, []):
-                st.markdown(f"- {c}")
-    with tabs[-1]:
-        st.subheader("What this app can and cannot do")
+            st.markdown("**🌧️ Daily weather**")
+            st.download_button("⬇️ Daily weather (CSV)", res["Meteorology"].tables["Daily data"].to_csv(index=False).encode("utf-8-sig"),
+                               file_name=f"{ct.name} - daily weather.csv", mime="text/csv", width="stretch")
+    st.subheader("Methods paragraph")
+    st.text_area("Methods", report.methods_paragraph(ct), height=110, label_visibility="collapsed")
+    st.subheader("Data sources to cite")
+    for mod in res:
+        for c in report.DATA_CITATIONS.get(mod, []):
+            st.markdown(f"- {c}")
+
+
+@st.fragment
+def results_section(ct, res):
+    step_title("③", "Results", "explore, play and download")
+    sections = ["Overview", "Maps"] + list(res) + ["Weather Lab", "Streamflow Lab", "Explorer", "Downloads", "Limits"]
+    sec = st.segmented_control("Show", sections, default="Overview", key="section", label_visibility="collapsed") or "Overview"
+    if sec == "Overview":
+        overview_section(ct, res)
+    elif sec == "Maps":
+        maps_section(ct, res)
+    elif sec in res:
+        module_section(sec, res[sec])
+    elif sec == "Weather Lab":
+        met = res.get("Meteorology")
+        rimd = met.extra.get("imd_result") if met else None
+        if rimd is None:
+            st.info("The Weather Lab uses the IMD data of the Meteorology part. Make the report with Meteorology "
+                    "(it is in Quick and Full).")
+        else:
+            from kyc import ui_weather
+            ui_weather.show(rimd, ct)
+    elif sec == "Streamflow Lab":
+        from kyc import ui_flow
+        ui_flow.show(ct, res)
+    elif sec == "Explorer":
+        from kyc import ui_explorer
+        ui_explorer.show(res)
+    elif sec == "Downloads":
+        downloads_section(ct, res)
+    else:
         for k, v in LIMITS:
             st.markdown(f"**{k}.** {v}")
 
+
+if ct is not None and ss.res:
+    results_section(ct, ss.res)
+
 st.divider()
-st.caption("Know Your Catchment • open data and open-source Python (Streamlit, pyflwdir, rasterio, geopandas). "
-           "For exploration and teaching; check key numbers before design use.")
+st.caption("Know Your Catchment · open data (Copernicus DEM, IMD, NASA POWER, ESA WorldCover, Esri land cover, MODIS, "
+           "SoilGrids, JRC surface water, OpenStreetMap, CWC NRLD, geoBoundaries, WorldPop) and open-source Python "
+           "(Streamlit, pyflwdir, rasterio, geopandas). Related apps: "
+           + " · ".join(f"[{k}]({v})" for k, v in LINKS.items()) + f". Version {VERSION}.")

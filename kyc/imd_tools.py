@@ -1046,7 +1046,7 @@ Dates
 
 def all_tables(res):
     """Work out every summary table once, for the screen and for the downloads."""
-    import analysis as A
+    from . import imdp_analysis as A
     monthly, yearly, indices, means = [], [], [], []
     design, maxima, spis, droughts = [], [], [], []
     for s in res.sites:

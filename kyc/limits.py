@@ -20,6 +20,13 @@ LIMITS = [
      "Penman-Monteith PET. IMD has no such variables."),
     ("Evapotranspiration", "MODIS actual ET (500 m) is a satellite model estimate and is known to be biased in irrigated "
      "and urban areas. Rainfall minus ET is therefore an approximate water yield."),
+    ("Maps", "Interactive maps and the map downloads are stored at up to 1,200 cells on a side, so for big catchments "
+     "they are slightly coarser than the analysis grid. The analysis itself uses the full grid."),
+    ("Weather Lab", "Design rainfall needs at least 10 complete years and is less certain for 50 and 100 years; "
+     "rainfall for each subbasin is made only up to 100 subbasins."),
+    ("Streamflow Lab", "Short gaps are filled only by joining the values on either side and are flagged; long gaps "
+     "should be filled in Hydro Gap Fill. Signatures use CAMELS definitions and need several complete years; flood "
+     "frequency needs at least 8 water years."),
     ("Groundwater (GRACE)", "Not included: GRACE cells are about 300 km wide and its free download needs a login."),
     ("Streamflow", "The app has no built-in flow data. Upload daily flow as a CSV. For the CAMELS-IND gauges, use the "
      "CAMELS-IND Explorer app instead."),

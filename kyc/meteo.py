@@ -115,10 +115,15 @@ def pet_penman_monteith(tmax, tmin, rh, u2, rs, ra, elev):
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
+MAX_SUBBASIN_SITES = 100
+
+
 def get_daily(ct, start, end, progress=None, elev=None, power_cells=1, subbasins=True):
-    """One daily table for the catchment: IMD rainfall and temperature (area-weighted), NASA POWER
-    humidity, wind and sunshine, and two PET estimates. Also IMD rainfall for every subbasin."""
-    from . import weather as W
+    """One daily table for the catchment, using the IMD Data Puller engine (imd_tools.pull_data) for IMD
+    rainfall (0.25°) and temperature (1°), area-weighted, for the catchment and every subbasin; NASA POWER
+    for humidity, wind and sunshine; and two PET estimates."""
+    from . import imd_tools as T
+    from .weather import IMD_DIR
     say = progress or (lambda m: None)
     poly = ct.boundary.geometry.iloc[0]
     info = {}
@@ -127,33 +132,38 @@ def get_daily(ct, start, end, progress=None, elev=None, power_cells=1, subbasins
     info["power_cells"] = n
     df = power.copy()
     df["Rainfall source"] = "NASA POWER (IMD not available)"
-    places = {"Catchment": poly}
-    if subbasins and getattr(ct, "subbasins", None) is not None and len(ct.subbasins):
-        for _, row in ct.subbasins.iterrows():
-            places[f"Subbasin {int(row['Subbasin'])}"] = row.geometry
+    sites = [T.Site("Catchment", poly)]
+    sb = getattr(ct, "subbasins", None)
+    if subbasins and sb is not None and 1 < len(sb) <= MAX_SUBBASIN_SITES:
+        sites += [T.Site(f"Subbasin {int(r['Subbasin'])}", r.geometry) for _, r in sb.iterrows()]
+    elif subbasins and sb is not None and len(sb) > MAX_SUBBASIN_SITES:
+        info["sub_note"] = (f"Weather for each subbasin is made only up to {MAX_SUBBASIN_SITES} subbasins; "
+                            "choose a bigger stream threshold to get it.")
     try:
-        rain, cells, probs = W.imd_series(places, "rain", start, end, say)
-        df["Rainfall (mm)"] = rain["Catchment"].reindex(df.index).fillna(df["Rainfall (mm)"]) \
-            if rain["Catchment"].notna().any() else df["Rainfall (mm)"]
-        df["Rainfall source"] = "IMD 0.25° gridded"
-        info["imd_cells"] = W.cell_table(cells)
-        info["imd_cells_raw"] = cells
-        info["sub_rain"] = rain.drop(columns=["Catchment"]) if len(places) > 1 else None
-        info["imd_problems"] = probs
-        gaps = int(rain["Catchment"].reindex(df.index).isna().sum())
-        if gaps:
-            info["imd_gap_days"] = gaps
+        res = T.pull_data(sites, ["rain", "tmax", "tmin"], int(start), int(end), IMD_DIR, add_pet=True,
+                          progress=lambda f, m: say(f"IMD: {m} ({100 * f:.0f} %)"))
+        info["imd_result"] = res
+        info["imd_problems"] = res.problems
+        info["imd_notes"] = res.notes
+        c = res.daily["Catchment"]
+        rain_col = T.VARIABLES["rain"]["column"]
+        if rain_col in c and c[rain_col].notna().any():
+            df["Rainfall (mm)"] = c[rain_col].reindex(df.index).fillna(df["Rainfall (mm)"])
+            df["Rainfall source"] = "IMD 0.25° gridded"
+            gaps = int(c[rain_col].reindex(df.index).isna().sum())
+            if gaps:
+                info["imd_gap_days"] = gaps
+        for v, col in (("tmax", "Maximum temperature (°C)"), ("tmin", "Minimum temperature (°C)")):
+            k = T.VARIABLES[v]["column"]
+            if k in c and c[k].notna().any():
+                df[col] = c[k].reindex(df.index).fillna(df[col])
+                info["imd_temp"] = True
+        df["Mean temperature (°C)"] = (df["Maximum temperature (°C)"] + df["Minimum temperature (°C)"]) / 2
+        if len(sites) > 1:
+            info["sub_rain"] = pd.DataFrame({s.name: res.daily[s.name][rain_col] for s in sites[1:]
+                                             if rain_col in res.daily[s.name]})
     except Exception as e:  # noqa: BLE001
         info["imd_error"] = str(e)[:220]
-    try:
-        tx, _, _ = W.imd_series({"Catchment": poly}, "tmax", start, end, say)
-        tn, _, _ = W.imd_series({"Catchment": poly}, "tmin", start, end, say)
-        df["Maximum temperature (°C)"] = tx["Catchment"].reindex(df.index).fillna(df["Maximum temperature (°C)"])
-        df["Minimum temperature (°C)"] = tn["Catchment"].reindex(df.index).fillna(df["Minimum temperature (°C)"])
-        df["Mean temperature (°C)"] = (df["Maximum temperature (°C)"] + df["Minimum temperature (°C)"]) / 2
-        info["imd_temp"] = True
-    except Exception as e:  # noqa: BLE001
-        info["imd_temp_error"] = str(e)[:150]
     lat = poly.centroid.y
     doy = df.index.dayofyear.values
     ra = extraterrestrial_radiation(lat, doy)
@@ -165,6 +175,38 @@ def get_daily(ct, start, end, progress=None, elev=None, power_cells=1, subbasins
         df["Solar radiation (MJ/m²/day)"].values, ra, elev or 0)
     df.index.name = "Date"
     return df, info
+
+
+def imd_cell_figure(ct, cm, var):
+    """One IMD grid (rain 0.25° or temperature 1°): each cell coloured by its long-term value, with the
+    share of the catchment it covers written in it."""
+    from shapely.geometry import box as _box
+    import geopandas as gpd
+    from . import imd_tools as T
+    step = T.VARIABLES[var]["grid"].step
+    h = step / 2
+    value_col = cm.columns[-1]
+    ok = cm["Has data"].astype(bool) & cm[value_col].notna()
+    g = gpd.GeoDataFrame(cm.assign(geometry=[_box(lo - h, la - h, lo + h, la + h)
+                                             for lo, la in zip(cm["Longitude"], cm["Latitude"])]), crs="EPSG:4326")
+    fig, ax = plt.subplots(figsize=(6.4, 5.4))
+    if (~ok).any():
+        g[~ok].plot(ax=ax, color="#e0e0e0", edgecolor="#777777", linewidth=0.5)
+    vals = cm.loc[ok, value_col]
+    lo, hi = (float(vals.min()), float(vals.max())) if len(vals) else (0.0, 1.0)
+    if hi - lo < 1e-6:
+        lo, hi = lo - (50 if var == "rain" else 1), hi + (50 if var == "rain" else 1)
+    g[ok].plot(ax=ax, column=value_col, cmap="Blues" if var == "rain" else "OrRd", edgecolor="#555555",
+               linewidth=0.6, legend=True, vmin=lo, vmax=hi, legend_kwds={"label": value_col, "shrink": 0.7})
+    ct.boundary.boundary.plot(ax=ax, color="#d7301f", linewidth=1.5)
+    for lo, la, v, w in zip(cm["Longitude"], cm["Latitude"], cm[value_col], cm["Weight"]):
+        if np.isfinite(v):
+            ax.text(lo, la, f"{v:,.0f}\n{100 * w:.0f} %" if var == "rain" else f"{v:.1f}\n{100 * w:.0f} %",
+                    ha="center", va="center", fontsize=7)
+    ax.set_xlabel("Longitude (°E)"); ax.set_ylabel("Latitude (°N)")
+    what = "rainfall, 0.25°" if var == "rain" else "maximum temperature, 1°"
+    ax.set_title(f"IMD {what} cells: long-term value and share of the catchment", fontsize=10)
+    return fig
 
 
 def max_run(bool_series):
@@ -333,28 +375,30 @@ def run(ct, daily, info=None):
     else:
         r.notes.append("Temperature, humidity, wind and sunshine come from NASA POWER (IMD temperature was not available). "
                        "PET uses the FAO-56 Penman-Monteith and Hargreaves methods.")
-    # IMD cells over the catchment
-    if info.get("imd_cells") is not None:
-        r.tables["IMD rainfall cells used (0.25°)"] = info["imd_cells"]
-        r.metric("IMD rainfall cells used", len(info["imd_cells"]), "0.25° cells, area-weighted")
-        try:
-            from shapely.geometry import box as _box
-            import geopandas as gpd
-            c = info["imd_cells_raw"]
-            fig, ax = plt.subplots(figsize=(6.2, 5.4))
-            boxes = gpd.GeoDataFrame({"Weight": c["Weight"].values},
-                                     geometry=[_box(lo - 0.125, la - 0.125, lo + 0.125, la + 0.125)
-                                               for lo, la in zip(c["Longitude"], c["Latitude"])], crs="EPSG:4326")
-            boxes.plot(ax=ax, column="Weight", cmap="Blues", edgecolor="#555555", linewidth=0.6, legend=True,
-                       legend_kwds={"label": "Weight (share of catchment)", "shrink": 0.7})
-            ct.boundary.boundary.plot(ax=ax, color="#d7301f", linewidth=1.4)
-            for lo, la, wv in zip(c["Longitude"], c["Latitude"], c["Weight"]):
-                ax.text(lo, la, f"{wv:.2f}", ha="center", va="center", fontsize=7)
-            ax.set_xlabel("Longitude (°E)"); ax.set_ylabel("Latitude (°N)")
-            ax.set_title("IMD 0.25° rainfall cells and their weights")
-            r.fig("IMD grid over the catchment", fig)
-        except Exception as e:  # noqa: BLE001
-            r.errors.append(f"IMD grid map skipped: {e}")
+    # both IMD grids over the catchment
+    res_imd = info.get("imd_result")
+    if res_imd is not None:
+        for var, title in (("rain", "IMD rainfall grid (0.25°) over the catchment"),
+                           ("tmax", "IMD temperature grid (1°) over the catchment")):
+            cm = res_imd.cell_means.get(("Catchment", var))
+            if cm is None or not len(cm):
+                continue
+            t = cm.copy()
+            t["Share of catchment (%)"] = (100 * t.pop("Weight")).round(2)
+            t["Fraction of cell inside"] = t["Fraction of cell inside"].round(3)
+            r.tables[f"IMD {'rainfall' if var == 'rain' else 'temperature'} cells used"] = t
+            try:
+                r.fig(title, imd_cell_figure(ct, cm, var))
+            except Exception as e:  # noqa: BLE001
+                r.errors.append(f"IMD grid map skipped: {e}")
+        cmr = res_imd.cell_means.get(("Catchment", "rain"))
+        cmt = res_imd.cell_means.get(("Catchment", "tmax"))
+        r.metric("IMD cells used", f"{len(cmr) if cmr is not None else 0} rain, {len(cmt) if cmt is not None else 0} temperature",
+                 "area-weighted")
+        for n in info.get("imd_notes", [])[:3]:
+            r.notes.append(n)
+    if info.get("sub_note"):
+        r.notes.append(info["sub_note"])
     # rainfall by subbasin
     sr = info.get("sub_rain")
     if sr is not None and len(sr.columns):
@@ -380,6 +424,7 @@ def run(ct, daily, info=None):
             r.errors.append(f"Subbasin rainfall map skipped: {e}")
     r.notes.append("Rainy day follows the IMD definition (2.5 mm or more). Extreme indices follow the ETCCDI list. "
                    "Trends use the Mann-Kendall test at the 5 % level with Sen's slope.")
+    r.extra["imd_result"] = info.get("imd_result")
     r.extra.update(dict(mean_P=meanP, mean_PET=pet, AI=AI, ai_class=ai_class, monsoon_share=monsoon_share,
                         period=(full[0], full[-1]), mean_T=ann["Mean temperature (°C)"].mean(),
                         annual=ann, source=daily["Rainfall source"].iloc[0], cv=cv,

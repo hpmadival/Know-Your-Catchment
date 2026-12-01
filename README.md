@@ -9,33 +9,41 @@ For the 472 gauged CAMELS-IND catchments (with observed streamflow), use the com
 [CAMELS-IND Explorer](https://camels-ind-explorer.streamlit.app). For SWAT input files, use
 [SWAT Saathi](https://swat-saathi.streamlit.app).
 
-## The four steps
+## How it works
 
-1. **Find the catchment.** Click the outlet on a map, type its coordinates, or upload a boundary (zipped
-   shapefile, GeoJSON, KML or GeoPackage). The point is moved onto the biggest river within 1 km. The catchment is
-   traced at 90 m in a 50 km square that grows by itself (up to 300 km) until the whole catchment fits, then re-traced
-   at 30 m for a sharp boundary. The 110 major rivers of India can be burned into the DEM so flow follows the real river
-   on flat plains.
-2. **Streams and subbasins.** A slider of round thresholds (0.5, 1, 2, 5, 10 km²…) shows how many subbasins each
-   gives. Every stream junction starts a new subbasin, as in ArcSWAT and QSWAT; subbasin 1 is at the outlet. Each
-   threshold's result is remembered, so going back is instant.
-3. **Make the report.**
-   - **Quick** (about 1–2 minutes): terrain, subbasins, 10 years of IMD weather, land cover, soil, dams and water bodies.
-   - **Full** (a few minutes more): adds 30-year trends and drought, rainfall by subbasin over 30 years, crops from NDVI,
-     the water balance, erosion, land cover change since 2017, districts and population.
-   - **Choose parts myself.**
-   You can also add **your own layers** (gauges, dams, canals, wells, project points as zipped shapefiles, GeoJSON,
-   KML, GeoPackage or Latitude/Longitude CSV) and a **daily streamflow** CSV.
-4. **Results.** One tab per part, plus:
-   - **Analysis**: pick a data set (daily catchment weather, daily IMD rainfall of every subbasin, NDVI, yearly
-     water balance, your streamflow, or any time series CSV you upload), choose variables, period and time step
-     (as it is, monthly, seasonal, yearly), and view it as a time series, average year, box plot by month,
-     exceedance curve, anomaly, Mann-Kendall trend test, moving average, relationship between two variables, or
-     double mass curve, with a statistics table and a CSV download.
-   - **Downloads**: PDF report, Excel workbook, GIS zip (QSWAT-ready `outlet.shp` and `subbasin_outlets.shp`,
-     subbasins, streams, boundary, DEM, flow direction, flow accumulation, stream order and HAND rasters), daily
-     weather CSV, methods paragraph and references.
-   - **Limits**: what each result can and cannot tell you.
+**① Your catchment** — the SWAT Saathi delineation screen. One map with light, dark, street, satellite and
+topographic base maps, the India outline, the IMD rainfall (0.25°) or temperature (1°) grid, place search, live
+coordinates and full screen. Three ways in:
+- **📍 Click the outlet** with the marker tool (it moves onto the biggest river within the distance you set),
+- **⌨️ Type coordinates**, or
+- **🗺️ Upload or draw a boundary** (shapefile, GeoJSON, GeoPackage, KML, or draw ⬠ / ▭ on the map).
+
+The catchment is traced at 90 m in a square that grows by itself, then re-traced at 30 m. A progress bar shows the
+time left and how long it took. Then a **stream threshold slider** (each value shows how many subbasins it gives),
+five summary cards, the Subbasins and Catchment numbers tables, and a delineation zip (QSWAT-ready shapefiles,
+flow grids, tables, GeoJSON).
+
+**② The report** — ⚡ Quick, 🔬 Full or 🧩 your own choice, with a progress bar (step, % done, time left, time so far)
+and the time each part took. Add your own layers and a daily streamflow file here or later.
+
+**③ Results** — buttons for each section:
+- **Overview**: key numbers, the auto-written study area paragraph, timings.
+- **Maps**: every map as a layer on an interactive map (elevation with hill shading, slope, aspect, wetness index,
+  stream order, land cover and change, NDVI, cropping intensity, irrigated cropland, soil texture, soil groups, clay,
+  sand, carbon, water holding, curve number, HAND, erosion, surface water), with opacity, base map, subbasins,
+  streams and the IMD cells on top. Each map downloads as a GeoTIFF with its QGIS style.
+- **One section per topic** (terrain, subbasins, meteorology with **both IMD grids**, hydrology, land use, crops,
+  soil, erosion, dams and water bodies, context, your layers).
+- **Weather Lab** — the IMD Data Puller for the catchment and every subbasin: daily, yearly, anomaly, month-by-year
+  heatmap, average year, compare subbasins, a **subbasin rainfall map with a year slider**, rain indices, trends,
+  design rainfall (Gumbel and GEV by L-moments, 1–5 days), SPI drought periods and the IMD cells map.
+- **Streamflow Lab** — upload daily flow; data check (availability strip, gap list, longest gap); fill short gaps
+  with flags, or send long gaps to **[Hydro Gap Fill](https://hpmadival.github.io/Hydro-Gap-Fill/)** with a ready
+  CSV and bring the filled file back; then hydrograph with IMD rainfall, flow duration curve, seasonal pattern,
+  water balance by June–May water year, CAMELS signatures, baseflow, flood frequency (Gumbel, GEV, Log-Pearson III),
+  recession (Brutsaert–Nieber) and an event explorer.
+- **Explorer** — any series, any time step, nine views, statistics and CSV.
+- **Downloads** — PDF report, Excel, GIS zip, every map for QGIS (GeoTIFF + .qml), Google Earth KMZ, daily weather.
 
 ## Data (all open, no login)
 
@@ -67,7 +75,7 @@ Set the environment variable `KYC_IMD_DIR` to a folder if you want downloaded IM
 ## Project layout
 
 ```
-app.py              the app: four steps, result tabs, Analysis tab
+app.py              the app: ① catchment, ② report, ③ results
 kyc/catchment.py    tracing (pyflwdir), 90 m search + 30 m re-trace, streams, subbasins, HAND
 kyc/dem.py          Copernicus DEM and ESA WorldCover from AWS
 kyc/imd_tools.py    IMD Data Puller engine (download, read, cell weights)
@@ -81,8 +89,15 @@ kyc/soil.py         SoilGrids, texture, soil groups, water holding, K factor
 kyc/erosion.py      RUSLE and HAND hazard classes
 kyc/water.py        NRLD dams, OpenStreetMap water features, JRC surface water
 kyc/layers.py       your own layers
+kyc/maps.py         interactive map layers, GeoTIFF + QGIS styles, Google Earth KMZ
+kyc/tracker.py      progress bar with time left and time taken (from SWAT Saathi)
+kyc/streamflow.py   Streamflow Lab calculations (gaps, signatures, events, flood frequency)
+kyc/ui_weather.py   Weather Lab screen (IMD Data Puller views)
+kyc/ui_flow.py      Streamflow Lab screen
+kyc/ui_explorer.py  Explorer screen
+kyc/imdp_analysis.py, kyc/imdp_charts.py   from the IMD Data Puller (design rainfall, SPI, charts)
 kyc/context.py      districts, states, population
-kyc/analysis.py     the Analysis tab's calculations
+kyc/analysis.py     the Explorer's calculations
 kyc/report.py       PDF, Excel, GIS zip, study area paragraph
 kyc/limits.py       the limits text
 kyc/stats.py        Mann-Kendall, SPI, flood frequency, baseflow filter
