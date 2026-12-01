@@ -65,7 +65,8 @@ def run(ct):
         rows_out.append({"Stream order": u, "Number of segments": n_seg,
                          "Total length (km)": round(length, 2),
                          "Mean segment length (km)": round(length / n_seg, 3) if n_seg else np.nan})
-    so = pd.DataFrame(rows_out)
+    so = pd.DataFrame(rows_out, columns=["Stream order", "Number of segments", "Total length (km)",
+                                         "Mean segment length (km)"])
     rb = []
     for i in range(len(so) - 1):
         n1, n2 = so.loc[i, "Number of segments"], so.loc[i + 1, "Number of segments"]

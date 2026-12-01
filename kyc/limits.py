@@ -4,8 +4,13 @@ LIMITS = [
     ("Catchment size", "Clicking an outlet searches a square that grows from 50 km to 300 km wide. Catchments that "
      "still touch its edge (roughly over 30,000–50,000 km², like the whole Krishna or Godavari) are cut off: upload "
      "their boundary instead."),
-    ("Cell size", "The catchment is traced at 90 m and then re-traced at 30 m when the free server's memory allows "
-     "(about 12 million cells). Bigger catchments stay at 90 m. Coarser cells give shorter streams and gentler slopes."),
+    ("Cell size", "To stay inside the free server's memory, the app keeps every job under about 4 million cells. "
+     "Catchments up to roughly 3,000 km² are traced at 30 m. Bigger ones get coarser cells automatically: about "
+     "45–60 m up to 10,000 km², 90–135 m up to 30,000 km², and 180 m or more beyond that. Coarser cells give "
+     "shorter streams and gentler slopes. The cell size used is always shown. Running the app on your own computer "
+     "with a bigger KYC_CELL_BUDGET gives finer cells."),
+    ("Busy server", "Delineation, the report and the big downloads run one at a time on the server. If another "
+     "visitor's job is running, yours waits with a 'queued' message and then starts by itself."),
     ("Stream threshold", "Stream counts, orders, drainage density and the number of subbasins depend on the threshold. "
      "Always report it. The app makes at most 400 subbasins."),
     ("DEM quality", "The Copernicus DEM is a surface model: in towns and forests it measures rooftops and tree tops. In "

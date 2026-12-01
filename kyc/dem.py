@@ -101,8 +101,8 @@ def build_dem(grid):
     if not pieces:
         raise MapError("No Copernicus DEM tiles were found for this area.")
     dem = np.full(grid.shape, -9999.0, dtype="float32")
-    _paint(dem, [(a.astype("float32"), t, c, n) for a, t, c, n in pieces], grid, Resampling.bilinear,
-           -9999.0, -9999.0)
+    rs = Resampling.average if grid.res >= 1.5 * src_res else Resampling.bilinear
+    _paint(dem, [(a.astype("float32"), t, c, n) for a, t, c, n in pieces], grid, rs, -9999.0, -9999.0)
     dem[dem <= -9998] = np.nan
     return dem
 

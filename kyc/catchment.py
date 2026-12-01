@@ -27,7 +27,20 @@ from .common import Grid, utm_epsg, rasterize_mask
 # D8 codes (ESRI style, the same in pyflwdir): E, SE, S, SW, W, NW, N, NE
 OFFSETS = {1: (0, 1), 2: (1, 1), 4: (1, 0), 8: (1, -1), 16: (0, -1), 32: (-1, -1), 64: (-1, 0), 128: (-1, 1)}
 NODATA = -9999.0
-MAX_CELLS = 12_000_000          # largest grid the free server can route comfortably
+# Memory budget: the largest grid (cells) the app routes. About 6 million cells keeps a whole delineation plus the
+# report inside the free Streamlit server's memory. On your own computer you can raise it, for example
+#   KYC_CELL_BUDGET=30000000 streamlit run app.py
+CELL_BUDGET = int(os.environ.get("KYC_CELL_BUDGET", 4_000_000))
+MAX_CELLS = CELL_BUDGET
+RES_STEPS = [30, 45, 60, 90, 135, 180, 250, 350, 500, 750, 1000]
+
+
+def pick_res(width_m, height_m, finest=30):
+    """The finest cell size (from RES_STEPS) that keeps the grid inside the memory budget."""
+    for r in RES_STEPS:
+        if r >= finest and (width_m / r) * (height_m / r) <= CELL_BUDGET:
+            return r
+    return RES_STEPS[-1]
 MAX_SUBBASINS = 400
 BURN_DEPTH_M = 10.0
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
@@ -248,12 +261,19 @@ def _square_grid(lon, lat, half_km, res):
 # ----------------------------------------------------------------------------
 def trace_outlet(lon, lat, progress=None, start_km=25.0, max_km=150.0, snap_m=1000.0, fine=True,
                  burn_rivers=True, stream_km2=None):
-    """Trace the catchment draining to (lon, lat). The search square grows by itself."""
+    """Trace the catchment draining to (lon, lat).
+
+    1. Search: route the DEM in a square around the point (90 m, coarser for very big squares so the grid stays
+       inside the memory budget), doubling the square until the catchment no longer touches its edge.
+    2. Final trace: route again only inside the catchment's own box (plus 3 km), at the finest cell size the
+       memory budget allows (30 m for most catchments, coarser for big basins)."""
+    import gc
     say = progress or (lambda m: None)
     half = float(start_km)
     while True:
-        grid, x, y = _square_grid(lon, lat, half, 90)
-        say(f"Finding the catchment at 90 m in a {2 * half:.0f} km square…")
+        res_s = pick_res(2000 * half, 2000 * half, finest=90)
+        grid, x, y = _square_grid(lon, lat, half, res_s)
+        say(f"Finding the catchment at {res_s} m in a {2 * half:.0f} km square…")
         dem, src = fetch_dem(grid)
         if np.isnan(dem).all():
             raise TraceError("There is no elevation data around this point.")
@@ -263,40 +283,52 @@ def trace_outlet(lon, lat, progress=None, start_km=25.0, max_km=150.0, snap_m=10
         edge = _touches_edge(mask)
         if not edge or half >= max_km:
             break
+        del flw, upa, filled, dem
+        gc.collect()
         half = min(half * 2, max_km)
     if mask.sum() < 4:
         raise TraceError("The traced catchment is tiny. Move the point onto the river and try again.")
-    res_used, note = 90, ""
-    if fine and not edge:
+    area_s = float(mask.sum() * grid.cell_area_km2)
+    note = ""
+    res_used = res_s
+    if not edge:
         poly = polygonize(mask, grid).geometry.iloc[0]
         x0, y0, x1, y1 = poly.bounds
+        search = (grid, dem, src, flw, upa, filled, burned, mask, idx, sx, sy)
+        del flw, upa, filled, dem          # free the big search square before the final trace
+        gc.collect()
         margin = 3000.0
         for _ in range(2):
             bnds = (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
-            g30 = Grid.from_bounds(grid.crs, bnds, 30)
-            if g30.shape[0] * g30.shape[1] > MAX_CELLS:
-                note = "The catchment is too big to re-trace at 30 m on the free server, so the 90 m result is used."
-                break
-            say("Re-tracing at 30 m for a sharp boundary…")
-            d30, src30 = fetch_dem(g30)
-            f30, u30, fl30, b30 = route(d30, g30, burn_rivers)
-            area90 = mask.sum() * grid.cell_area_km2
+            res_f = pick_res(bnds[2] - bnds[0], bnds[3] - bnds[1], finest=30 if fine else res_s)
+            gf = Grid.from_bounds(grid.crs, bnds, res_f)
+            say(f"Tracing the catchment at {res_f} m inside its own box…")
+            df, srcf = fetch_dem(gf)
+            ff, uf, flf, bf = route(df, gf, burn_rivers)
             try:
-                i30, sx30, sy30 = _snap(u30, g30, sx, sy, 400.0, target_km2=area90)
+                i_f, sxf, syf = _snap(uf, gf, sx, sy, max(400.0, 1.5 * res_s), target_km2=area_s)
             except TraceError:
-                note = "The 30 m re-trace did not work here, so the 90 m result is used."
+                note = "The final trace did not work here, so the search result is used."
                 break
-            m30 = f30.basins(idxs=np.array([i30])) > 0
-            a30 = m30.sum() * g30.cell_area_km2
-            if not (0.7 * area90 <= a30 <= 1.3 * area90):
-                note = f"At 30 m the catchment came out very different ({a30:,.0f} km² instead of {area90:,.0f} km²), so the 90 m result is used."
+            mf = ff.basins(idxs=np.array([i_f])) > 0
+            a_f = mf.sum() * gf.cell_area_km2
+            if not (0.7 * area_s <= a_f <= 1.3 * area_s):
+                note = (f"At {res_f} m the catchment came out very different ({a_f:,.0f} km² instead of {area_s:,.0f} km²), "
+                        "so the search result is used.")
                 break
-            if _touches_edge(m30):
+            if _touches_edge(mf):
                 margin *= 3
                 continue
-            grid, dem, src, flw, upa, filled, burned = g30, d30, src30, f30, u30, fl30, b30
-            mask, idx, sx, sy, res_used = m30, i30, sx30, sy30, 30
+            search = (gf, df, srcf, ff, uf, flf, bf, mf, i_f, sxf, syf)
+            res_used = res_f
             break
+        grid, dem, src, flw, upa, filled, burned, mask, idx, sx, sy = search
+        del search
+        if res_used > 30:
+            note = (note + " " if note else "") + (
+                f"The catchment is big, so it was traced at {res_used} m cells to stay inside the free server's memory. "
+                "For finer cells, run the app on your own computer with a bigger KYC_CELL_BUDGET (see the README).")
+    gc.collect()
     ct = Catchment()
     ct.outlet_given = (lon, lat)
     ct.search_km = half
@@ -312,6 +344,7 @@ def trace_outlet(lon, lat, progress=None, start_km=25.0, max_km=150.0, snap_m=10
     if note:
         ct.warnings.append(note)
     set_threshold(ct, stream_km2 or auto_threshold(ct.area_km2), progress)
+    gc.collect()
     return ct
 
 
@@ -323,9 +356,7 @@ def from_polygon(boundary, outlet=None, progress=None, burn_rivers=True, stream_
     b = boundary.to_crs(crs).total_bounds
     pad = 3000.0
     bnds = (b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad)
-    cells30 = (bnds[2] - bnds[0]) * (bnds[3] - bnds[1]) / 900.0
-    res = 30 if cells30 <= MAX_CELLS else (90 if cells30 / 9 <= MAX_CELLS else
-                                          int(math.ceil(math.sqrt((bnds[2] - bnds[0]) * (bnds[3] - bnds[1]) / MAX_CELLS) / 10) * 10))
+    res = pick_res(bnds[2] - bnds[0], bnds[3] - bnds[1], finest=30)
     grid = Grid.from_bounds(crs, bnds, res)
     say(f"Reading the DEM for your boundary at {res} m…")
     dem, src = fetch_dem(grid)
@@ -346,6 +377,8 @@ def from_polygon(boundary, outlet=None, progress=None, burn_rivers=True, stream_
     _fill(ct, grid, dem, flw, upa, filled, mask, idx, sx, sy, x, y, burned)
     ct.boundary = boundary[["geometry"]].assign(Name="Catchment").to_crs("EPSG:4326")
     ct.method = f"Boundary uploaded by the user; terrain from the {src} at {res} m cells (pyflwdir D8 routing)."
+    if res > 30:
+        ct.warnings.append(f"The boundary is big, so it was routed at {res} m cells to stay inside the free server's memory.")
     if outlet is None:
         ct.warnings.append("No outlet was given, so the cell with the most flow inside the boundary was used.")
     drains = flw.basins(idxs=np.array([idx])) > 0
