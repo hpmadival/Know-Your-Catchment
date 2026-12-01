@@ -86,6 +86,14 @@ and the time each part took. Add your own layers and a daily streamflow file her
 To run it on your own computer: `pip install -r requirements.txt` then `streamlit run app.py`.
 Set the environment variable `KYC_IMD_DIR` to a folder if you want downloaded IMD years kept somewhere specific.
 
+### IMD pack: much faster weather (recommended)
+
+IMD serves only whole-India files, one per year (rainfall: 25 MB a year), from a slow server. The **IMD pack** is a
+compact copy cut into tiles and kept as files of this repository's GitHub Release `imd-pack-v1`; a catchment then
+needs only a few MB. Build it once a year in Colab with `tools/build_imd_pack.py` (the steps are at the top of that
+file). Years not in the pack, and every year if there is no pack, still come from IMD. To use a pack somewhere
+else, set `KYC_IMD_PACK` to its address.
+
 ### Faster districts (optional)
 
 District and state names come from geoBoundaries. To skip that download (and its occasional time-outs), put the two

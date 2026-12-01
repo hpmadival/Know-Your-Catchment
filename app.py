@@ -115,6 +115,19 @@ div[data-testid="stMetricLabel"] p {font-size: 0.85rem; opacity: 0.75;}
 .step-n {display: inline-flex; width: 1.9rem; height: 1.9rem; border-radius: 50%; background: #2a78d6;
          color: #ffffff; align-items: center; justify-content: center; margin-right: 0.6rem; font-size: 1.05rem;}
 .step-sub {font-weight: 400; opacity: 0.6; font-size: 0.95rem; margin-left: 0.7rem;}
+.st-key-thr_box {border: 2px solid #2a78d6 !important; background: rgba(42,120,214,0.06);}
+.st-key-thr_box h3 {margin-top: 0; padding-top: 0.2rem;}
+.thr-why {font-size: 1rem; line-height: 1.55; margin-bottom: 0.6rem;}
+.st-key-thr_box {border: 2.5px solid #2a78d6 !important; background: rgba(42,120,214,0.09); border-radius: 14px;
+                 padding: 0.4rem 0.9rem 0.8rem 0.9rem; box-shadow: 0 0 0 4px rgba(42,120,214,0.12);}
+.st-key-thr_box [data-testid="stSlider"] div[role="slider"] {width: 28px !important; height: 28px !important;}
+.st-key-thr_box [data-testid="stSlider"] [data-baseweb="slider"] div {font-size: 1.02rem;}
+.thr-now {font-size: 1.6rem; font-weight: 800; margin: 0.2rem 0 0.1rem 0;}
+.thr-now span {font-size: 1rem; font-weight: 500; opacity: 0.75;}
+.st-key-thr_box div[data-baseweb="slider"] {padding-top: 1.6rem; padding-bottom: 0.6rem;}
+.st-key-thr_box div[data-baseweb="slider"] > div > div {height: 10px !important; border-radius: 5px;}
+.st-key-thr_box div[role="slider"] {width: 30px !important; height: 30px !important; box-shadow: 0 0 0 5px rgba(42,120,214,0.25);}
+.st-key-thr_box div[data-testid="stSliderThumbValue"] {font-size: 1.05rem; font-weight: 700;}
 </style>""", unsafe_allow_html=True)
 
 
@@ -506,10 +519,35 @@ def area_section():
     if ct.stream_threshold_km2 not in choices:
         choices = sorted(set(choices) | {ct.stream_threshold_km2})
     counts = {v: C.estimate_subbasin_count(ct, v) for v in choices}
-    new = st.select_slider("Stream threshold (km²): a stream starts where at least this much land drains to it. "
-                           "Left = more, smaller subbasins; right = fewer, bigger ones.", options=choices,
-                           value=ct.stream_threshold_km2, format_func=lambda v: f"{v:g} km² · about {counts[v]} subbasins",
-                           key=f"thr_{id(ct)}")
+    tkey = f"thr_{id(ct)}"
+    if ss.get(tkey) not in choices:
+        ss[tkey] = ct.stream_threshold_km2
+    allowed = [v for v in choices if counts[v] <= C.MAX_SUBBASINS]
+
+    def nearest(n):
+        return min(allowed, key=lambda v: abs(counts[v] - n)) if allowed else ct.stream_threshold_km2
+    with st.container(border=True, key="thr_box"):
+        st.markdown("### 🎚️ Step ①b · Choose how many subbasins (this sets how fast the report is)")
+        st.markdown("<div class='thr-why'>Every stream reach gets its own subbasin, and the report works out weather "
+                    "and results <b>for each subbasin</b>. So: <b>fewer subbasins = faster report</b>. Pick a button, "
+                    "or slide: ⬅️ left for more, smaller subbasins (detail for SWAT or HEC-HMS), ➡️ right for fewer, "
+                    "bigger ones (quicker, enough to know the catchment).</div>", unsafe_allow_html=True)
+        b = st.columns(3)
+        for col, (label, n, tip) in zip(b, [("⚡ Fast · about 10 subbasins", 10, "Quickest report"),
+                                            ("⚖️ Balanced · about 25", 25, "Good for most uses"),
+                                            ("🔍 Detailed · about 60", 60, "For SWAT / HEC-HMS models; slower")]):
+            v = nearest(n)
+            if col.button(f"{label}", key=f"thr_preset_{n}", width="stretch", help=f"{tip}: {v:g} km² threshold, "
+                          f"about {counts.get(v, '?')} subbasins", type="primary" if v == ss[tkey] else "secondary"):
+                ss[tkey] = v
+        new = st.select_slider("Stream threshold", options=choices, key=tkey,
+                               format_func=lambda v: f"{v:g} km² · about {counts[v]} subbasins",
+                               label_visibility="collapsed")
+        n_now = counts.get(new, len(ct.sub_table))
+        speed = ("⚡ fast report" if n_now <= 15 else "a little slower, more detail" if n_now <= 40
+                 else "🐢 slower report" if n_now <= 100 else "🐢 slow; weather per subbasin is skipped above 100")
+        st.markdown(f"<div class='thr-now'>About {n_now} subbasins <span>· stream threshold {new:g} km² · "
+                    f"{speed}</span></div>", unsafe_allow_html=True)
     if new != ct.stream_threshold_km2:
         if counts[new] > C.MAX_SUBBASINS:
             st.error(f"About {counts[new]} subbasins: the most this app makes is {C.MAX_SUBBASINS}. Choose a bigger threshold.")
@@ -562,14 +600,14 @@ if ct is not None:
                     "cover, soil, dams and water bodies.</div>", unsafe_allow_html=True)
     elif full:
         chosen = list(FULL)
-        st.markdown("<div class='hint'>Everything: adds 30-year weather, crops from NDVI, the water balance, erosion, "
+        st.markdown("<div class='hint'>Everything: adds 20-year weather, crops from NDVI, the water balance, erosion, "
                     "land cover change and population.</div>", unsafe_allow_html=True)
     else:
         cols = st.columns(3)
         chosen = [m for i, m in enumerate(FULL) if cols[i % 3].checkbox(m, value=m in QUICK, help=HELP[m], key=f"m_{m}")]
     with st.expander("Settings and your own data"):
         c1, c2 = st.columns(2)
-        y0, y1 = c1.slider("Weather period", 1981, LAST_YEAR, (LAST_YEAR - (29 if full else 9), LAST_YEAR),
+        y0, y1 = c1.slider("Weather period", 1981, LAST_YEAR, (LAST_YEAR - (19 if full else 9), LAST_YEAR),
                            help="IMD rainfall and temperature with NASA POWER humidity, wind and sunshine (NASA POWER starts "
                                 "in 1981). Each IMD year is downloaded once and kept on the server, so repeat runs are fast.")
         nd0, nd1 = c2.slider("Greenness (NDVI) years", 2001, LAST_YEAR, (LAST_YEAR - 2, LAST_YEAR))
@@ -579,6 +617,13 @@ if ct is not None:
                                      type=["zip", "geojson", "json", "kml", "gpkg", "csv"])
         flow_file = st.file_uploader("Daily streamflow (optional): CSV with Date and Discharge in m³/s. You can also add it "
                                      "later in the Streamflow Lab.", type=["csv"])
+    nsub = len(ct.sub_table) if ct.sub_table is not None else 0
+    if nsub > 25:
+        st.warning(f"Your catchment has **{nsub} subbasins**, so the weather is worked out {nsub + 1} times. For a faster "
+                   "report, choose **⚡ Fast** or **⚖️ Balanced** in the subbasin box above (Step ①b).")
+    else:
+        st.caption(f"{nsub} subbasins · weather period {y0}–{y1} ({y1 - y0 + 1} years). Fewer subbasins and fewer "
+                   "years make the report faster.")
     if st.button("📊 Make the report", type="primary", width="stretch", disabled=not chosen):
         from kyc import terrain, subbasins, meteo, hydro, landcover, soil, erosion, water, context, layers
         from kyc import streamflow as Fl
