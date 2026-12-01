@@ -532,8 +532,11 @@ DATE_SHIFT_TEXT = {
 def pull_data(sites, variables, start_year, end_year, data_dir, add_pet=False,
               keep_cell_values=False, keep_grid=False, rain_shift=0,
               days_since_rain_mm=None, progress=None, backup_dir=BACKUP_DIR, parallel=3,
-              start_date=None, end_date=None):
+              start_date=None, end_date=None, pack=None):
     """Download (if needed) and extract daily data for every site.
+
+    pack: optional imd_pack.Pack. Years it holds are read from its tiles instead of downloading IMD's
+          whole-India files; other years are downloaded as usual.
 
     rain_shift: 0, -1 or +1 days, to line rainfall dates up with other records.
     days_since_rain_mm: if a number, add a 'Days since rain' column using that
@@ -569,9 +572,14 @@ def pull_data(sites, variables, start_year, end_year, data_dir, add_pet=False,
         # --- download ---
         # a few years at a time: much faster than one by one, gentle on IMD's server
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        ready = []
+        in_pack = (pack.years(var) if pack is not None else set()) & set(usable)
+        ready = sorted(in_pack)
+        if in_pack:
+            say(step / total_steps, f"{info['name']}: {len(in_pack)} years from the IMD pack")
+            step += len(in_pack)
+        to_get = [y for y in usable if y not in in_pack]
         with ThreadPoolExecutor(max_workers=max(1, int(parallel))) as pool:
-            jobs = {pool.submit(download_year, var, y, data_dir, backup_dir=backup_dir): y for y in usable}
+            jobs = {pool.submit(download_year, var, y, data_dir, backup_dir=backup_dir): y for y in to_get}
             for done, job in enumerate(as_completed(jobs), 1):
                 y = jobs[job]
                 try:
@@ -582,7 +590,7 @@ def pull_data(sites, variables, start_year, end_year, data_dir, add_pet=False,
                 except OSError as err:
                     res.problems.append(f"Could not save {info['name'].lower()} for {y}: {err}")
                 step += 1
-                say(step / total_steps, f"Got {info['name'].lower()} for {done} of {len(usable)} years")
+                say(step / total_steps, f"Got {info['name'].lower()} for {done + len(in_pack)} of {len(usable)} years")
         ready.sort()
         step += len(years) - len(usable)
         res.years_missing[var] = [y for y in years if y not in ready]
@@ -591,7 +599,11 @@ def pull_data(sites, variables, start_year, end_year, data_dir, add_pet=False,
             continue
 
         # --- which cells (land mask taken from the first year read) ---
-        first = read_year(var, ready[0], data_dir)
+        def _read(y):
+            if y in in_pack:
+                return pack.read_year(var, y)
+            return read_year(var, y, data_dir)
+        first = _read(ready[0])
         has_data = ~np.all(np.isnan(first), axis=0)
         site_cells = {}
         for s in sites:
@@ -630,7 +642,7 @@ def pull_data(sites, variables, start_year, end_year, data_dir, add_pet=False,
         for y in years:
             say(step / total_steps, f"Reading {info['name'].lower()} for {y}")
             yd = pd.date_range(f"{y}-01-01", periods=days_in_year(y), freq="D")
-            arr = first if y == ready[0] else (read_year(var, y, data_dir) if y in ready else None)
+            arr = first if y == ready[0] else (_read(y) if y in ready else None)
             for s in sites:
                 c = site_cells[s.name]
                 if len(c) == 0:

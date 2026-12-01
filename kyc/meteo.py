@@ -144,7 +144,11 @@ def get_daily(ct, start, end, progress=None, elev=None, power_cells=1, subbasins
         info["sub_note"] = (f"Weather for each subbasin is made only up to {MAX_SUBBASIN_SITES} subbasins; "
                             "choose a bigger stream threshold to get it.")
     try:
+        from . import imd_pack
+        pack = imd_pack.open_pack(sites, ["rain", "tmax", "tmin"], IMD_DIR, say=say)
+        info["imd_pack"] = pack is not None
         res = T.pull_data(sites, ["rain", "tmax", "tmin"], int(start), int(end), IMD_DIR, add_pet=True, parallel=5,
+                          pack=pack,
                           progress=lambda f, m: say(f"IMD: {m} ({100 * f:.0f} %)"))
         info["imd_result"] = res
         info["imd_problems"] = res.problems
