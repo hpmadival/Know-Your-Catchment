@@ -1,4 +1,5 @@
 """Engineering Lab screen: monthly water balance, design flood and what-if sliders."""
+from .ui_common import pick
 import altair as alt
 import numpy as np
 import pandas as pd
@@ -139,18 +140,18 @@ def design_flood(ct, inp):
     amc = c[1].radio("Ground wetness", ["II", "III", "I"], key="eng_amc", horizontal=True,
                      format_func={"I": "Dry (I)", "II": "Normal (II)", "III": "Wet (III)"}.get,
                      help="Indian design practice often assumes wet ground (III) during monsoon storms.")
-    kind = c[2].selectbox("Rain pattern in the 24 hours", G.STORMS, key="eng_storm")
+    kind = pick("Rain pattern in the 24 hours", G.STORMS, key="eng_storm", where=c[2])
     base = c[3].number_input("Baseflow (m³/s)", 0.0, 100000.0, 0.0, key="eng_base")
     opts = _tc_options(inp["tc"])
     c2 = st.columns([2, 1, 1])
     if opts:
         names = list(opts) + ["My own value"]
         default = 2 if ct.area_km2 > 250 and len(opts) >= 3 else 0
-        pick = c2[0].selectbox("Time of concentration", names, index=default, key="eng_tc_pick",
-                               format_func=lambda n: f"{n}: {opts[n]:.1f} h" if n in opts else n)
-        tc = opts.get(pick)
+        pick_tc = pick("Time of concentration", names, default=names[default], key="eng_tc_pick", where=c2[0],
+                       format_func=lambda n: f"{n}: {opts[n]:.1f} h" if n in opts else n)
+        tc = opts.get(pick_tc)
     else:
-        pick = "My own value"
+        pick_tc = "My own value"
         tc = None
         c2[0].info("Run 'Terrain and shape' to get the time of concentration; enter it by hand meanwhile.")
     if tc is None:
@@ -180,8 +181,8 @@ def design_flood(ct, inp):
             col.metric(f"{T}-year flood peak", f"{r['Peak discharge (m³/s)'].iloc[0]:,.0f} m³/s",
                        f"{r['24-hour rain (mm)'].iloc[0]:.0f} mm rain", delta_color="off")
     st.dataframe(summ, hide_index=True, width="stretch")
-    show_T = st.multiselect("Hydrographs to draw", list(hyd), default=[T for T in (25, 100) if T in hyd],
-                            key="eng_show_T", format_func=lambda t: f"{t}-year")
+    show_T = st.pills("Hydrographs to draw (click to add or remove)", list(hyd), selection_mode="multi",
+                      default=[T for T in (25, 100) if T in hyd], key="eng_show_T", format_func=lambda t: f"{t}-year")
     if show_T:
         long = pd.concat([hyd[T].assign(Flood=f"{T}-year") for T in show_T])
         st.altair_chart(alt.Chart(long).mark_line().encode(
@@ -221,9 +222,9 @@ def what_if(ct, inp):
     have = G.land_shares(combos)
     classes = [k for k in G.LC_NAMES if k in have.index and k not in (70, 80)]
     c = st.columns([1.2, 1.2, 1, 1])
-    frm = c[0].multiselect("Take land from", classes, default=[k for k in (40,) if k in classes] or classes[:1],
+    frm = c[0].pills("Take land from (one or more)", classes, selection_mode="multi", default=[k for k in (40,) if k in classes] or classes[:1],
                            format_func=G.LC_NAMES.get, key="wi_from")
-    to = c[1].selectbox("Turn it into", [50, 10, 40, 30, 20, 60], format_func=G.LC_NAMES.get, key="wi_to")
+    to = pick("Turn it into", [50, 10, 40, 30, 20, 60], format_func=G.LC_NAMES.get, key="wi_to", where=c[1])
     pts = c[2].slider("How much (% of catchment)", 0, 50, 10, key="wi_pts")
     dp = c[3].slider("Rainfall change (%)", -30, 30, 0, key="wi_rain",
                      help="For example +10 % for a wetter future climate.")

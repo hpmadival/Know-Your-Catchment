@@ -1,4 +1,5 @@
 """Explorer screen: any series the app produced (or your own) in different ways."""
+from .ui_common import pick
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -46,7 +47,7 @@ def show(res):
         st.info("Run a report with Meteorology (or upload a time series above) to analyse data here.")
         return
     c1, c2 = st.columns([1, 2])
-    src = c1.selectbox("Data set", list(sources))
+    src = pick("Data set", list(sources), key="ex_src", where=c1)
     df = sources[src]
     cols = list(df.columns)
     default = [c for c in cols if "Rainfall" in c][:1] or cols[:1]
@@ -60,12 +61,12 @@ def show(res):
         ya, yb = c1.select_slider("Period", options=yrs, value=(yrs[0], yrs[-1]))
     else:
         ya = yb = yrs[0]
-    step = c2.selectbox("Time step", ["As it is", "Monthly", "Seasonal (each year)", "Yearly"],
-                        index=1 if src.startswith("Daily") else 0)
-    view = c3.selectbox("View", ["Time series", "Average year (month by month)", "Box plot by month",
+    step = pick("Time step", ["As it is", "Monthly", "Seasonal (each year)", "Yearly"],
+                default="Monthly" if src.startswith("Daily") else "As it is", key=f"ex_step_{src}", where=c2)
+    view = pick("View", ["Time series", "Average year (month by month)", "Box plot by month",
                                  "Exceedance (duration) curve", "Difference from the average (anomaly)",
                                  "Trend test (yearly)", "Moving average", "Relationship between two variables",
-                                 "Double mass curve"])
+                                 "Double mass curve"], key="ex_view")
     d = df.loc[(df.index.year >= ya) & (df.index.year <= yb), var]
     agg = A.aggregate(d, step)
     st.caption("Amounts in mm (rainfall, PET, runoff) are added up over each time step; everything else is averaged.")

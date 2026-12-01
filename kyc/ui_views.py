@@ -1,4 +1,5 @@
 """Screens for the satellite photo, the 3D view and comparing catchments."""
+from .ui_common import pick
 import io
 
 import altair as alt
@@ -33,7 +34,7 @@ def satellite(ct):
     this = dt.date.today().year
     c = st.columns([1, 1.6, 1])
     year = c[0].selectbox("Year", list(range(this, 2016, -1)), index=1, key="sat_year")
-    season = c[1].selectbox("Season", list(S.SEASONS), key="sat_season")
+    season = pick("Season", list(S.SEASONS), key="sat_season", where=c[1])
     go = c[2].button("🛰️ Get the picture", type="primary", width="stretch")
     key = (ct.name, ct.area_km2, year, season)
     if go:
@@ -80,7 +81,7 @@ def view3d(ct):
     c = st.columns([1.2, 1.4, 1, 1])
     mode = c[0].radio("View", ["Interactive", "Picture"], horizontal=True, key="v3_mode",
                       help="Interactive needs internet map tiles; Picture is drawn from the app's own DEM.")
-    tex = c[1].selectbox("Ground cover", list(V.TEXTURES), key="v3_tex", disabled=mode != "Interactive")
+    tex = pick("Ground cover", list(V.TEXTURES), key="v3_tex", where=c[1])
     ex = c[2].slider("Stretch heights", 1.0, 6.0, 2.0, 0.5, key="v3_ex")
     streams = c[3].toggle("Streams", value=True, key="v3_streams")
     if mode == "Interactive":
@@ -128,15 +129,15 @@ def compare(ct, res):
     st.write("In the list: " + ", ".join(f"**{x['name']}** ({x['area_km2']:,.0f} km²)" for x in cards))
     tab, names = K.table(cards)
     parts = ["All"] + list(dict.fromkeys(tab["Part"]))
-    part = st.selectbox("Part", parts, key="cmp_part")
+    part = pick("Part", parts, key="cmp_part")
     show = (tab if part == "All" else tab[tab["Part"] == part]).copy()
     for n in names:
         show[n] = show[n].map(lambda v: "" if v is None or v != v else (f"{v:,.4g}" if isinstance(v, float) else str(v)))
     st.dataframe(show, hide_index=True, width="stretch", height=min(600, 38 + 35 * len(show)))
     num, _ = K.table(cards, numeric_only=True)
     if len(num):
-        pick = st.selectbox("Draw one number", list(num["Part"] + " | " + num["Number"]), key="cmp_pick")
-        row = num[(num["Part"] + " | " + num["Number"]) == pick].iloc[0]
+        one = pick("Draw one number", list(num["Part"] + " | " + num["Number"]), key="cmp_pick")
+        row = num[(num["Part"] + " | " + num["Number"]) == one].iloc[0]
         d = pd.DataFrame({"Catchment": names, "Value": [row[n] for n in names]}).dropna()
         st.altair_chart(alt.Chart(d).mark_bar(color="#2a78d6").encode(
             alt.X("Value:Q", title=f"{row['Number']} ({row['Unit']})" if row["Unit"] else row["Number"]),

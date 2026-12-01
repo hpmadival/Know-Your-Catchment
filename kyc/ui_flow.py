@@ -1,4 +1,5 @@
 """Streamflow Lab screen: upload daily flow, check it, fill short gaps (or send it to Hydro Gap Fill), then play."""
+from .ui_common import pick
 import altair as alt
 import numpy as np
 import pandas as pd
@@ -207,7 +208,7 @@ def show(ct, res):
         st.write("The biggest independent flow peaks (at least 7 days apart). Pick one to see the storm behind it.")
         st.dataframe(pk, hide_index=True, width="stretch", height=220)
         if len(pk):
-            d = st.selectbox("Peak", list(pk["Peak date"]), key="fl_ev")
+            d = pick("Peak", list(pk["Peak date"]), key="fl_ev")
             d = pd.Timestamp(d)
             w = st.slider("Days before and after", 3, 30, 10, key="fl_ev_w")
             win = pd.date_range(d - pd.Timedelta(days=w), d + pd.Timedelta(days=w))

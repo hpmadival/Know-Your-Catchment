@@ -1,5 +1,6 @@
 """Weather Lab screen: the IMD Data Puller's charts, indices, trends, design rainfall and drought index for the
 catchment and every subbasin, plus a subbasin rainfall map with a year slider."""
+from .ui_common import pick
 import folium
 import numpy as np
 import pandas as pd
@@ -52,7 +53,7 @@ def summary_cards(res, tables, site):
 
 def overview(res, tables, sites):
     a, b = st.columns([2, 1])
-    site = a.selectbox("Catchment or subbasin", sites, key="wl_ov_site")
+    site = pick("Catchment or subbasin", sites, key="wl_ov_site", where=a)
     b.write("")
     b.download_button(f"⬇️ Daily data for {site} (CSV)", res.daily[site].to_csv(date_format="%Y-%m-%d").encode("utf-8-sig"),
                       file_name=f"{site} daily IMD.csv", mime="text/csv", width="stretch")
@@ -65,9 +66,9 @@ def overview(res, tables, sites):
 
 def charts(res, sites):
     a, b = st.columns(2)
-    site = a.selectbox("Catchment or subbasin", sites, key="wl_ch_site")
+    site = pick("Catchment or subbasin", sites, key="wl_ch_site", where=a)
     df = res.daily[site]
-    col = b.selectbox("Variable", [c for c in df.columns if c != T.DAYS_SINCE_RAIN], key="wl_ch_col")
+    col = pick("Variable", [c for c in df.columns if c != T.DAYS_SINCE_RAIN], key="wl_ch_col", where=b)
     view = st.radio("Chart", ["Daily", "Year by year", "Wetter or drier than average", "Month by month", "Average year"],
                     horizontal=True, key="wl_ch_view", label_visibility="collapsed")
     yt, mt = T.yearly_table(df), T.monthly_table(df)
@@ -101,7 +102,7 @@ def charts(res, sites):
 def compare(tables, sites):
     ya = tables["Yearly summary"]
     cols = [c for c in ya.columns if c not in ("Site", "Year")]
-    col = st.selectbox("Variable", cols, key="wl_cmp_col")
+    col = pick("Variable", cols, key="wl_cmp_col")
     chosen = st.multiselect("Catchment and subbasins (up to 8)", sites, default=sites[:min(4, len(sites))],
                             max_selections=8, key="wl_cmp_sites")
     if chosen:
@@ -116,8 +117,8 @@ def indices(tables, sites):
         st.info("No rain indices (no complete years).")
         return
     a, b = st.columns(2)
-    site = a.selectbox("Catchment or subbasin", sites, key="wl_ri_site")
-    col = b.selectbox("Index", list(T.INDEX_INFO), key="wl_ri_col")
+    site = pick("Catchment or subbasin", sites, key="wl_ri_site", where=a)
+    col = pick("Index", list(T.INDEX_INFO), key="wl_ri_col", where=b)
     ri = ri_all[ri_all.Site == site]
     st.altair_chart(C.index_bars(ri, col), width="stretch")
     st.caption(T.INDEX_INFO[col] + " Years with any missing day are left out.")
@@ -131,7 +132,7 @@ def trends(res, tables, sites):
         return
     st.write("Every yearly value, tested for a steady rise or fall. **Change per decade** is Sen's slope; the "
              "**p-value** comes from the Mann-Kendall test (below 0.05 is usually read as a clear trend).")
-    site = st.selectbox("Show", ["All"] + sites, key="wl_tr_site")
+    site = pick("Show", ["All"] + sites, key="wl_tr_site")
     show_table(tr if site == "All" else tr[tr.Site == site])
 
 
@@ -139,8 +140,8 @@ def design(res, sites):
     st.write("The rainfall you can expect **once in 2, 5, 10, 25, 50 or 100 years**, for 1, 2, 3 and 5 days in a row "
              "(culverts, check dams, drains). 'Once in 25 years' means a 4 % chance in any one year.")
     a, b = st.columns(2)
-    site = a.selectbox("Catchment or subbasin", sites, key="wl_dr_site")
-    dur = b.selectbox("Rain over", [1, 2, 3, 5], format_func=lambda d: f"{d} day" + ("s" if d > 1 else ""), key="wl_dr_dur")
+    site = pick("Catchment or subbasin", sites, key="wl_dr_site", where=a)
+    dur = pick("Rain over", [1, 2, 3, 5], format_func=lambda d: f"{d} day" + ("s" if d > 1 else ""), key="wl_dr_dur", where=b)
     df = res.daily[site]
     table, notes = A.design_rainfall(df)
     if table.empty:
@@ -159,8 +160,8 @@ def drought(res, sites):
     st.write("The **Standardised Precipitation Index (SPI)**: 0 is normal, −1 or less is dry, +1 or more is wet. "
              "The 3-month index follows seasonal droughts, the 12-month index longer dry spells.")
     a, b = st.columns(2)
-    site = a.selectbox("Catchment or subbasin", sites, key="wl_spi_site")
-    scale = b.selectbox("Time scale", A.SPI_SCALES, index=1, format_func=lambda k: f"{k}-month", key="wl_spi_scale")
+    site = pick("Catchment or subbasin", sites, key="wl_spi_site", where=a)
+    scale = pick("Time scale", A.SPI_SCALES, default=A.SPI_SCALES[1], format_func=lambda k: f"{k}-month", key="wl_spi_scale", where=b)
     sp, notes = A.spi(res.daily[site])
     if sp.empty:
         st.info(" ".join(notes))
@@ -187,7 +188,7 @@ def _cells_layer(cm, var, value_col, cmap):
 
 def cell_map(res, ct):
     import branca.colormap as bcm
-    var = st.selectbox("Grid", ["rain", "tmax", "tmin"], format_func=lambda v: f"{NAME_OF[v]} "
+    var = pick("Grid", ["rain", "tmax", "tmin"], format_func=lambda v: f"{NAME_OF[v]} "
                        f"({'0.25°' if v == 'rain' else '1°'} cells)", key="wl_map_var")
     cm = res.cell_means.get(("Catchment", var))
     if cm is None or not len(cm):

@@ -1,5 +1,9 @@
 """Module 8: Context (states, districts, population, towns)."""
 import json
+import os
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import numpy as np
@@ -11,27 +15,83 @@ from .common import ModuleResult, HTTP_HEADERS
 
 GEOB = "https://www.geoboundaries.org/api/current/gbOpen/IND/{lvl}/"
 WORLDPOP = "https://api.worldpop.org/v1/services/stats"
+WORLDPOP_TASK = "https://api.worldpop.org/v1/tasks/{}"
+DATA = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+# Optional files kept in the app's data folder (no download needed, instant): the geoBoundaries "simplified" files
+LOCAL = {"ADM2": "india-districts.geojson", "ADM1": "india-states.geojson"}
+CACHE = os.path.join(tempfile.gettempdir(), "kyc-cache")
+
+
+def _get(url, timeout, tries=3, **kw):
+    """GET with a short connect time, a few retries and a growing pause between them."""
+    last = None
+    for i in range(tries):
+        try:
+            r = requests.get(url, headers=HTTP_HEADERS, timeout=(10, timeout), **kw)
+            if r.status_code == 200:
+                return r
+            last = RuntimeError(f"the server answered {r.status_code}")
+        except requests.RequestException as e:
+            last = e
+        time.sleep(2 + 3 * i)
+    raise RuntimeError(f"no answer after {tries} tries ({str(last)[:120]})")
 
 
 @lru_cache(maxsize=2)
 def admin_layer(level="ADM2"):
-    meta = requests.get(GEOB.format(lvl=level), headers=HTTP_HEADERS, timeout=60).json()
+    """District (ADM2) or state (ADM1) outlines: the app's own copy if present, then a cached download, then
+    geoBoundaries itself."""
+    local = os.path.join(DATA, LOCAL[level])
+    if os.path.exists(local):
+        return gpd.read_file(local)
+    os.makedirs(CACHE, exist_ok=True)
+    cached = os.path.join(CACHE, f"geoboundaries-IND-{level}.geojson")
+    if os.path.exists(cached) and os.path.getsize(cached) > 1000:
+        return gpd.read_file(cached)
+    meta = _get(GEOB.format(lvl=level), 40).json()
     url = meta.get("simplifiedGeometryGeoJSON") or meta["gjDownloadURL"]
-    gj = requests.get(url, headers=HTTP_HEADERS, timeout=180).json()
-    return gpd.GeoDataFrame.from_features(gj["features"], crs="EPSG:4326")
+    raw = _get(url, 150).content
+    with open(cached + ".part", "wb") as f:
+        f.write(raw)
+    os.replace(cached + ".part", cached)
+    return gpd.read_file(cached)
 
 
-def worldpop_total(boundary, year=2020):
-    geom = boundary.geometry.iloc[0].simplify(0.002)
-    gj = {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {},
-                                                    "geometry": json.loads(gpd.GeoSeries([geom]).to_json())["features"][0]["geometry"]}]}
-    rr = requests.get(WORLDPOP, params={"dataset": "wpgppop", "year": year, "geojson": json.dumps(gj),
-                                        "runasync": "false"}, headers=HTTP_HEADERS, timeout=120)
-    rr.raise_for_status()
-    js = rr.json()
-    if js.get("status") == "finished" or "data" in js:
-        return float(js["data"]["total_population"])
-    raise RuntimeError(js.get("error_message", "WorldPop did not return a result"))
+def _pop_geojson(boundary):
+    geom = boundary.geometry.iloc[0]
+    tol = 0.002 if geom.area < 1 else 0.01               # simpler outline for big catchments: faster, same total
+    geom = geom.simplify(tol)
+    return json.dumps({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {},
+                       "geometry": json.loads(gpd.GeoSeries([geom]).to_json())["features"][0]["geometry"]}]})
+
+
+_POP = {}
+
+
+def worldpop_total(boundary, year=2020, wait_s=150):
+    """WorldPop total population. Uses WorldPop's 'run in the background' mode and checks back every few seconds,
+    which is far more reliable for big areas than waiting on one long request."""
+    gj = _pop_geojson(boundary)
+    key = (gj, year)
+    if key in _POP:
+        return _POP[key]
+    r = _get(WORLDPOP, 60, params={"dataset": "wpgppop", "year": year, "geojson": gj, "runasync": "true"})
+    js = r.json()
+    t0 = time.time()
+    while not (js.get("status") == "finished" or "total_population" in (js.get("data") or {})):
+        if js.get("error"):
+            raise RuntimeError(js.get("error_message", "WorldPop reported an error"))
+        tid = js.get("taskid")
+        if not tid:
+            raise RuntimeError("WorldPop did not start the job")
+        if time.time() - t0 > wait_s:
+            raise RuntimeError(f"WorldPop is busy (no result after {wait_s} s). Try again later.")
+        time.sleep(3)
+        js = _get(WORLDPOP_TASK.format(tid), 30).json()
+        js.setdefault("taskid", tid)
+    pop = float(js["data"]["total_population"])
+    _POP[key] = pop
+    return pop
 
 
 def run(ct, water=None, progress=None, admin=None):
@@ -39,8 +99,12 @@ def run(ct, water=None, progress=None, admin=None):
     utm = ct.grid.crs
     A = ct.area_km2
     bnd = ct.boundary.to_crs(utm)
+    pool = ThreadPoolExecutor(max_workers=3)
+    pop_job = pool.submit(worldpop_total, ct.boundary)          # population starts at once, in parallel
+    if admin is None:
+        pool.submit(admin_layer, "ADM1")                        # states too
     try:
-        if progress: progress("Finding the districts and states the catchment covers…")
+        if progress: progress("Finding the districts and states the catchment covers (geoBoundaries)…")
         adm = admin if admin is not None else admin_layer("ADM2")
         cand = adm[adm.intersects(ct.boundary.geometry.iloc[0])].to_crs(utm)
         if len(cand):
@@ -70,15 +134,18 @@ def run(ct, water=None, progress=None, admin=None):
             r.metric("Districts", len(out), ", ".join(out["District"].head(4)))
             r.extra["districts"] = list(out["District"])
     except Exception as e:  # noqa: BLE001
-        r.errors.append(f"District boundaries could not be downloaded: {str(e)[:160]}")
+        r.errors.append("District boundaries could not be downloaded from geoBoundaries this time "
+                        f"({str(e)[:120]}). The rest of the report is fine; try again later.")
     try:
-        if progress: progress("Asking WorldPop for the population…")
-        pop = worldpop_total(ct.boundary)
+        if progress: progress("Waiting for the WorldPop population count…")
+        pop = pop_job.result()
         r.metric("Population (WorldPop 2020)", f"{pop:,.0f}", "people")
         r.metric("Population density", round(pop / A, 0), "people per km²")
         r.extra["population"] = pop
     except Exception as e:  # noqa: BLE001
-        r.errors.append(f"WorldPop population could not be read: {str(e)[:160]}")
+        r.errors.append("The WorldPop population count did not come back this time "
+                        f"({str(e)[:120]}). The rest of the report is fine; try again later.")
+    pool.shutdown(wait=False, cancel_futures=True)
     if water is not None:
         if water.extra.get("rivers"):
             r.metric("Main named rivers (OSM)", len(water.extra["rivers"]), ", ".join(water.extra["rivers"][:4]))
