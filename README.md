@@ -49,6 +49,14 @@ and the time each part took. Add your own layers and a daily streamflow file her
   recession (Brutsaert–Nieber), an event explorer and a **GR4J rainfall-runoff model** (automatic calibration and
   validation, sliders for the four parameters, gap-free download).
 - **Explorer** — any series, any time step, nine views, statistics and CSV.
+- **Engineering Lab → Future climate** — change in rainfall, extremes and temperature for 2031–2050 against
+  1995–2014 from seven high-resolution CMIP6 models (Open-Meteo climate service), what it means for runoff, water
+  shortage and the 100-year flood, and a future daily weather file (delta method on the IMD record).
+- **Satellite** — a cloud-free Sentinel-2 picture of the catchment for any season and year since 2017, the NDWI water
+  index and an open-water map with its area; GeoTIFF downloads.
+- **3D view** — turn and tilt the catchment over satellite or map tiles with the boundary and streams, or a 3D picture
+  from the app's own DEM.
+- **Compare** — put catchments side by side; save a catchment's numbers as a small card file and load cards later.
 - **Downloads** — PDF report, Excel, GIS zip, every map for QGIS (GeoTIFF + .qml), Google Earth KMZ, daily weather.
 
 ## Data (all open, no login)
@@ -111,6 +119,11 @@ kyc/streamflow.py   Streamflow Lab calculations (gaps, signatures, events, flood
 kyc/engineering.py  water balance, design flood, what-if and GR4J calculations
 kyc/ui_engineering.py  Engineering Lab screen
 kyc/jobs.py         one heavy job at a time on the server
+kyc/climate.py      future climate (Open-Meteo CMIP6 HighResMIP)
+kyc/satellite.py    Sentinel-2 photo and NDWI water map
+kyc/view3d.py       3D view
+kyc/compare.py      catchment cards and comparison
+kyc/ui_views.py     Satellite, 3D view and Compare screens
 kyc/ui_weather.py   Weather Lab screen (IMD Data Puller views)
 kyc/ui_flow.py      Streamflow Lab screen
 kyc/ui_explorer.py  Explorer screen
