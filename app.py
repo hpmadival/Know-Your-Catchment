@@ -23,6 +23,19 @@ from streamlit_folium import st_folium
 st.set_page_config(page_title="Know Your Catchment · everything about a catchment in India", page_icon="💧",
                    layout="wide", initial_sidebar_state="collapsed")
 
+# Every download button: no page redraw after the download (saves memory and time). Big files are passed
+# as functions, so they are only made when the button is clicked.
+from streamlit.delta_generator import DeltaGenerator as _DG  # noqa: E402
+if not getattr(_DG.download_button, "_kyc", False):
+    _orig_dl = _DG.download_button
+
+    def _download_button(self, *a, **k):
+        k.setdefault("on_click", "ignore")
+        return _orig_dl(self, *a, **k)
+    _download_button._kyc = True
+    _DG.download_button = _download_button
+    st.download_button = _download_button.__get__(st._main)
+
 # After an update on Streamlit Cloud, the server can keep old copies of the app's own modules in memory.
 # If any file in kyc/ is newer than what is loaded, reload them all (twice, so modules that import each
 # other all see the new versions).
@@ -488,7 +501,7 @@ def area_section():
     c1, c2 = st.columns([3, 1])
     from kyc import report
     c1.download_button(f"⬇️ Download the delineation ({len(ct.sub_table)} subbasins): QSWAT-ready shapefiles, GeoTIFF "
-                       "grids, tables and GeoJSON", report.gis_zip(ct, {}), file_name=f"{ct.name} delineation.zip",
+                       "grids, tables and GeoJSON", lambda: report.gis_zip(ct, {}), file_name=f"{ct.name} delineation.zip",
                        mime="application/zip", width="stretch", type="primary", key=f"dl_delin_{ct.stream_threshold_km2}")
     if c2.button("Start again with a new outlet", width="stretch"):
         ss.ct, ss.outlet_pt, ss.boundary_gdf = None, None, None
@@ -604,6 +617,8 @@ if ct is not None:
                 r = safe_run(h, mod, layers.run, ct, uploads)
             res[mod] = r if r is not None else h
         total, times = trk.done()
+        import gc
+        gc.collect()
         ss.timing = (total, times)
         ss.res = {m: res[m] for m in MODULES if m in res}
         from kyc.report import study_area_paragraph
@@ -676,7 +691,7 @@ def maps_section(ct, res):
               use_container_width=True, returned_objects=[])
     st.markdown(MP.legend_html(spec), unsafe_allow_html=True)
     d1, d2 = st.columns(2)
-    d1.download_button("⬇️ This map as a GeoTIFF", MP.geotiff_bytes(spec), file_name=f"{spec['title']}.tif",
+    d1.download_button("⬇️ This map as a GeoTIFF", lambda: MP.geotiff_bytes(spec), file_name=f"{spec['title']}.tif",
                        mime="image/tiff", width="stretch")
     d2.download_button("⬇️ Its QGIS style (.qml, keep it next to the .tif)", MP.qml(spec).encode(),
                        file_name=f"{spec['title']}.qml", mime="text/xml", width="stretch")
@@ -735,27 +750,23 @@ def downloads_section(ct, res):
     c1, c2, c3 = st.columns(3)
     with c1:
         st.markdown("**📄 PDF report**")
-        if st.button("Prepare the PDF report", width="stretch"):
-            with st.spinner("Building the PDF…"):
-                try:
-                    ss.pdf = report.pdf_bytes(ct, res, ss.paragraph, list(res))
-                except Exception as e:  # noqa: BLE001
-                    st.error(f"PDF failed: {e}")
-        if ss.pdf:
-            st.download_button("⬇️ Download PDF", ss.pdf, file_name=f"{ct.name} - Know Your Catchment report.pdf",
-                               mime="application/pdf", type="primary", width="stretch")
+        para = ss.paragraph
+        st.download_button("⬇️ PDF report", data=lambda: report.pdf_bytes(ct, res, para, list(res)),
+                           file_name=f"{ct.name} - Know Your Catchment report.pdf", mime="application/pdf",
+                           type="primary", width="stretch")
+        st.caption("The PDF is made when you click (about 10–30 seconds).")
     with c2:
         st.markdown("**📊 Excel workbook (all tables)**")
-        st.download_button("⬇️ Download Excel", report.excel_bytes(ct, res), file_name=f"{ct.name} - tables.xlsx",
+        st.download_button("⬇️ Download Excel", lambda: report.excel_bytes(ct, res), file_name=f"{ct.name} - tables.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
     with c3:
         st.markdown("**🗺️ GIS files**")
-        st.download_button("⬇️ Shapefiles and grids (QSWAT-ready)", report.gis_zip(ct, res), file_name=f"{ct.name} - GIS.zip",
+        st.download_button("⬇️ Shapefiles and grids (QSWAT-ready)", lambda: report.gis_zip(ct, res), file_name=f"{ct.name} - GIS.zip",
                            mime="application/zip", width="stretch")
     c1, c2, c3 = st.columns(3)
     with c1:
         st.markdown("**🎨 Every map for QGIS** (GeoTIFF + style)")
-        st.download_button("⬇️ Maps for QGIS", MP.maps_zip(res), file_name=f"{ct.name} - maps for QGIS.zip",
+        st.download_button("⬇️ Maps for QGIS", lambda: MP.maps_zip(res), file_name=f"{ct.name} - maps for QGIS.zip",
                            mime="application/zip", width="stretch")
     with c2:
         st.markdown("**🌍 Google Earth**")
@@ -763,7 +774,7 @@ def downloads_section(ct, res):
         for mod in ("Dams, reservoirs and irrigation", "Your own layers"):
             if mod in res:
                 layers.update(res[mod].layers)
-        st.download_button("⬇️ KMZ for Google Earth", MP.kmz_bytes(ct, layers), file_name=f"{ct.name}.kmz",
+        st.download_button("⬇️ KMZ for Google Earth", lambda: MP.kmz_bytes(ct, layers), file_name=f"{ct.name}.kmz",
                            mime="application/vnd.google-earth.kmz", width="stretch")
     with c3:
         if "Meteorology" in res and "Daily data" in res["Meteorology"].tables:

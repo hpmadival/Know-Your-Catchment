@@ -1,4 +1,4 @@
-streamlit>=1.48
+streamlit>=1.67
 streamlit-folium>=0.22
 folium>=0.17
 altair>=5
