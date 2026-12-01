@@ -23,13 +23,30 @@ from streamlit_folium import st_folium
 st.set_page_config(page_title="Know Your Catchment · everything about a catchment in India", page_icon="💧",
                    layout="wide", initial_sidebar_state="collapsed")
 
+# After an update on Streamlit Cloud, the server can keep old copies of the app's own modules in memory.
+# If any file in kyc/ is newer than what is loaded, reload them all (twice, so modules that import each
+# other all see the new versions).
+import glob as _glob  # noqa: E402
+import importlib as _importlib  # noqa: E402
+import sys as _sys  # noqa: E402
+import kyc as _kyc  # noqa: E402
+_stamp = max(os.path.getmtime(p) for p in _glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kyc", "*.py")))
+if getattr(_kyc, "_loaded_stamp", None) not in (None, _stamp):
+    for _ in range(2):
+        for _name in sorted(n for n in list(_sys.modules) if n.startswith("kyc.")):
+            try:
+                _importlib.reload(_sys.modules[_name])
+            except Exception:  # noqa: BLE001
+                pass
+_kyc._loaded_stamp = _stamp
+
 from kyc import catchment as C  # noqa: E402
 from kyc import imd_tools as T  # noqa: E402
 from kyc.common import ModuleResult, safe_run  # noqa: E402
 from kyc.limits import LIMITS  # noqa: E402
 from kyc.tracker import Tracker, took  # noqa: E402
 
-VERSION = "2026-12-01 · Part 1 (SWAT Saathi delineation, maps, Weather and Streamflow Labs)"
+VERSION = "2026-12-01b · Part 1 (theme fix, auto-reload after updates)"
 HERE = os.path.dirname(os.path.abspath(__file__))
 TODAY = datetime.date.today()
 LAST_YEAR = TODAY.year - 1 if TODAY.month >= 6 else TODAY.year - 2   # latest year IMD has usually published
