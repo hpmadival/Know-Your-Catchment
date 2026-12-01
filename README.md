@@ -37,11 +37,17 @@ and the time each part took. Add your own layers and a daily streamflow file her
 - **Weather Lab** — the IMD Data Puller for the catchment and every subbasin: daily, yearly, anomaly, month-by-year
   heatmap, average year, compare subbasins, a **subbasin rainfall map with a year slider**, rain indices, trends,
   design rainfall (Gumbel and GEV by L-moments, 1–5 days), SPI drought periods and the IMD cells map.
+- **Engineering Lab** — a monthly **water balance** (Thornthwaite–Mather bucket with sliders for root depth and
+  quick runoff, checked against your flow if uploaded); a **design flood** for 2–100 years (IMD design rain + SCS
+  curve number + SCS unit hydrograph, with a choice of time of concentration, ground wetness and storm pattern);
+  and **What if?** sliders (turn farmland into built-up area or forest, change the rain) showing the change in
+  runoff, the 100-year flood and soil erosion.
 - **Streamflow Lab** — upload daily flow; data check (availability strip, gap list, longest gap); fill short gaps
   with flags, or send long gaps to **[Hydro Gap Fill](https://hpmadival.github.io/Hydro-Gap-Fill/)** with a ready
   CSV and bring the filled file back; then hydrograph with IMD rainfall, flow duration curve, seasonal pattern,
   water balance by June–May water year, CAMELS signatures, baseflow, flood frequency (Gumbel, GEV, Log-Pearson III),
-  recession (Brutsaert–Nieber) and an event explorer.
+  recession (Brutsaert–Nieber), an event explorer and a **GR4J rainfall-runoff model** (automatic calibration and
+  validation, sliders for the four parameters, gap-free download).
 - **Explorer** — any series, any time step, nine views, statistics and CSV.
 - **Downloads** — PDF report, Excel, GIS zip, every map for QGIS (GeoTIFF + .qml), Google Earth KMZ, daily weather.
 
@@ -102,6 +108,9 @@ kyc/layers.py       your own layers
 kyc/maps.py         interactive map layers, GeoTIFF + QGIS styles, Google Earth KMZ
 kyc/tracker.py      progress bar with time left and time taken (from SWAT Saathi)
 kyc/streamflow.py   Streamflow Lab calculations (gaps, signatures, events, flood frequency)
+kyc/engineering.py  water balance, design flood, what-if and GR4J calculations
+kyc/ui_engineering.py  Engineering Lab screen
+kyc/jobs.py         one heavy job at a time on the server
 kyc/ui_weather.py   Weather Lab screen (IMD Data Puller views)
 kyc/ui_flow.py      Streamflow Lab screen
 kyc/ui_explorer.py  Explorer screen

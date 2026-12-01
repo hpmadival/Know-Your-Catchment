@@ -3,7 +3,7 @@
 Layout (like SWAT Saathi and the IMD Data Puller):
   ① Your catchment  - one map: click or type an outlet, or upload / draw a boundary; streams and subbasins
   ② The report      - Quick, Full or your own choice; your own layers and streamflow
-  ③ Results         - Overview, Maps, one section per topic, Weather Lab, Streamflow Lab, Explorer, Downloads
+  ③ Results         - Overview, Maps, one section per topic, Weather Lab, Engineering Lab, Streamflow Lab, Explorer, Downloads
 
 Run it with:   streamlit run app.py
 """
@@ -62,7 +62,7 @@ from kyc.jobs import heavy, heavy_job  # noqa: E402
 
 QUEUED = "Another visitor's job is running on the server. Yours starts automatically as soon as it finishes…"
 
-VERSION = "2026-12-01b · Part 1 (theme fix, auto-reload after updates)"
+VERSION = "2026-12-01c · Part 2a (Engineering Lab, GR4J, big-basin memory fix)"
 HERE = os.path.dirname(os.path.abspath(__file__))
 TODAY = datetime.date.today()
 LAST_YEAR = TODAY.year - 1 if TODAY.month >= 6 else TODAY.year - 2   # latest year IMD has usually published
@@ -808,7 +808,7 @@ def downloads_section(ct, res):
 @st.fragment
 def results_section(ct, res):
     step_title("③", "Results", "explore, play and download")
-    sections = ["Overview", "Maps"] + list(res) + ["Weather Lab", "Streamflow Lab", "Explorer", "Downloads", "Limits"]
+    sections = ["Overview", "Maps"] + list(res) + ["Weather Lab", "Engineering Lab", "Streamflow Lab", "Explorer", "Downloads", "Limits"]
     sec = st.segmented_control("Show", sections, default="Overview", key="section", label_visibility="collapsed") or "Overview"
     if sec == "Overview":
         overview_section(ct, res)
@@ -825,6 +825,9 @@ def results_section(ct, res):
         else:
             from kyc import ui_weather
             ui_weather.show(rimd, ct)
+    elif sec == "Engineering Lab":
+        from kyc import ui_engineering
+        ui_engineering.show(ct, res)
     elif sec == "Streamflow Lab":
         from kyc import ui_flow
         ui_flow.show(ct, res)
