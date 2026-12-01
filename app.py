@@ -615,6 +615,36 @@ if ct is not None:
         job = heavy_job(lambda: qbox.info(QUEUED))
         job.__enter__()
         qbox.empty()
+        # start the slow downloads now, side by side, so they run while IMD downloads (see kyc/prefetch.py)
+        from kyc import prefetch as P
+        P.clear()
+        try:
+            poly0 = ct.boundary.geometry.iloc[0]
+            if need & {"Soil", "Erosion and hazards", "Hydrology and water balance"}:
+                g250 = ct.grid.coarser(250)
+                P.start(("soil", P.grid_key(g250)), soil.fetch_soilgrids, g250)
+            if need & {"Land use and land cover"}:
+                glc = landcover.lulc_grid(ct)
+                P.start(("worldcover", P.grid_key(glc)), landcover.fetch_worldcover, glc)
+            if "Crops and irrigation" in need:
+                g250 = ct.grid.coarser(250)
+                P.start(("ndvi", P.grid_key(g250), nd0, nd1), landcover.ndvi_stack, g250, nd0, nd1)
+            if "Hydrology and water balance" in need:
+                get_, gm_ = hydro.et_grid(ct)
+                yrs_ = hydro.et_years(range(y0, y1 + 1))
+                P.start(("et", P.grid_key(get_), tuple(yrs_)), hydro.modis_et, get_, gm_, yrs_)
+            if "Meteorology" in need:
+                pc = 4 if full else 1
+                P.start(("power", poly0.wkb_hex[:200], len(poly0.wkb), y0, y1, pc), meteo.power_catchment,
+                        poly0, y0, y1, None, max_cells=pc)
+            if need & {"Dams, reservoirs and irrigation"}:
+                P.start(("osm", poly0.wkt[:300], len(poly0.wkt)), water.osm_layers, ct.boundary)
+            if "Context" in need:
+                P.start(("pop", poly0.wkt[:300]), context.worldpop_total, ct.boundary)
+                P.start(("adm2",), context.admin_layer, "ADM2")
+                P.start(("adm1",), context.admin_layer, "ADM1")
+        except Exception:  # noqa: BLE001  an early start is only a speed-up; the parts still fetch on their own
+            pass
         trk = Tracker([(m, m, WEIGHTS[m] * (wmul if m == "Meteorology" else 1)) for m in steps], box)
         try:
             res = {}
@@ -657,6 +687,7 @@ if ct is not None:
                 res[mod] = r if r is not None else h
             total, times = trk.done()
         finally:
+            P.clear()
             job.__exit__(None, None, None)
         import gc
         gc.collect()
