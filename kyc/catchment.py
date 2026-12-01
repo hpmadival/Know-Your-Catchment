@@ -358,10 +358,11 @@ def from_polygon(boundary, outlet=None, progress=None, burn_rivers=True, stream_
 
 
 def _fill(ct, grid, dem, flw, upa, filled, mask, idx, sx, sy, x, y, burned):
+    upa = upa.astype("float32")
     ct.grid, ct.dem, ct.flw, ct.upa, ct.mask = grid, dem, flw, upa, mask
     ct.dem_filled = np.where(filled == NODATA, np.nan, filled).astype("float32")
-    ct.fdir = flw.to_array(ftype="d8").astype("int32")
-    ct.acc = (upa / grid.cell_area_km2).astype("float64")
+    ct.fdir = flw.to_array(ftype="d8").astype("uint8")
+    ct.acc = (upa / grid.cell_area_km2).astype("float32")
     ct.outlet_idx = int(idx)
     ct.outlet = _to_wgs(grid, sx, sy)
     ct.snap_distance_m = float(math.hypot(sx - x, sy - y))
@@ -417,7 +418,13 @@ def set_threshold(ct, thr, progress=None):
     if thr not in ct.networks:
         if progress: progress(f"Drawing streams and subbasins for a {thr:g} km² threshold…")
         ct.networks[thr] = _network(ct, thr)
-    net = ct.networks[thr]
+        # keep only the two most recent thresholds (each holds several full-size grids)
+        while len(ct.networks) > 2:
+            ct.networks.pop(next(k for k in ct.networks if k != thr))
+        import gc
+        gc.collect()
+    net = ct.networks.pop(thr)
+    ct.networks[thr] = net          # move to the end = most recently used
     ct.stream_threshold_km2 = thr
     for k, v in net.items():
         setattr(ct, k, v)
