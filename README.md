@@ -6,7 +6,7 @@ IMD weather, water balance, land use, crops, soil, erosion, dams and more. An **
 data your own way, and everything can be downloaded as a PDF, an Excel workbook and QSWAT-ready GIS files.
 
 For the 472 gauged CAMELS-IND catchments (with observed streamflow), use the companion app
-[CAMELS-IND Explorer](https://camels-ind-explorer.streamlit.app). For SWAT input files, use
+[CAMELS-IND Explorer](https://hpmadival.github.io/CAMELS-IND-Explorer). For SWAT input files, use
 [SWAT Saathi](https://swat-saathi.streamlit.app).
 
 ## How it works
@@ -85,6 +85,17 @@ and the time each part took. Add your own layers and a daily streamflow file her
 
 To run it on your own computer: `pip install -r requirements.txt` then `streamlit run app.py`.
 Set the environment variable `KYC_IMD_DIR` to a folder if you want downloaded IMD years kept somewhere specific.
+
+### Faster districts (optional)
+
+District and state names come from geoBoundaries. To skip that download (and its occasional time-outs), put the two
+"simplified" geoBoundaries files for India in the `data` folder with these names:
+
+- `data/india-districts.geojson` ← geoBoundaries-IND-ADM2_simplified.geojson
+- `data/india-states.geojson` ← geoBoundaries-IND-ADM1_simplified.geojson
+
+Without them the app downloads the files once per server start and keeps a copy. Population (WorldPop) runs at
+the same time, in WorldPop's background mode, and is checked every few seconds for up to 2½ minutes.
 
 ### Big catchments and memory
 

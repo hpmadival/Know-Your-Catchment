@@ -94,7 +94,7 @@ FULL = [m for m in MODULES if m != "Your own layers"]
 WEIGHTS = {"Terrain and shape": 6, "Subbasins and streams": 4, "Meteorology": 60, "Land use and land cover": 25,
            "Dams, reservoirs and irrigation": 30, "Crops and irrigation": 120, "Soil": 40,
            "Hydrology and water balance": 40, "Erosion and hazards": 10, "Context": 25, "Your own layers": 3}
-LINKS = {"CAMELS-IND Explorer": "https://camels-ind-explorer.streamlit.app",
+LINKS = {"CAMELS-IND Explorer": "https://hpmadival.github.io/CAMELS-IND-Explorer",
          "SWAT Saathi": "https://swat-saathi.streamlit.app",
          "IMD Data Puller": "https://imd-data-puller-app.streamlit.app",
          "Hydro Gap Fill": "https://hpmadival.github.io/Hydro-Gap-Fill/"}
@@ -333,6 +333,31 @@ if choice and choice != ss.get("theme_applied"):
       }}
     }})();
     </script>""", unsafe_allow_javascript=True)
+
+# ---------------------------------------------------------------------------
+# Quick guide (open on the first visit, folded once a catchment exists)
+# ---------------------------------------------------------------------------
+with st.expander("🧭 **Quick guide: how to use this app (1 minute)**", expanded=ss.get("ct") is None and not ss.get("res")):
+    g1, g2, g3 = st.columns(3)
+    g1.markdown("""**① Choose your catchment**
+- Click **📍** on the map, then click on the river at your outlet (a gauge, dam or bridge). Or type its
+  coordinates, or upload / draw a boundary.
+- Press **Delineate**. Move the **stream threshold** slider to get more or fewer subbasins.
+- New here? Press **✨ Try an example** at the top right.""")
+    g2.markdown("""**② Make the report**
+- **Quick** (1–2 minutes): terrain, subbasins, IMD weather, land use, soil, dams.
+- **Full** (a few minutes more): adds water balance, crops, erosion and context.
+- A progress bar shows the time taken and the time left. Keep the tab open.""")
+    g3.markdown("""**③ Explore and download**
+- The **buttons in a row** under ③ are the sections: Overview, Maps, one per topic, then the Labs
+  (Weather, Engineering, Streamflow), Explorer, Satellite, 3D view, Compare, Downloads and Limits.
+- Inside a section, **every choice is shown as a chip**: click one to switch. Long lists say how many
+  choices they hold.
+- **Downloads** gives the PDF, Excel, GIS files (QGIS styles included) and Google Earth.""")
+    st.markdown("<div class='hint'>Tips: big catchments (thousands of km²) are traced with coarser cells to fit the "
+                "free server, and the cell size is always shown. If one part of the report fails (an online source is "
+                "busy), the rest still works; run it again later. Read <b>Limits</b> before using numbers in a design "
+                "or a paper.</div>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------------------------
 # Step ①: your catchment
@@ -657,18 +682,26 @@ def maps_section(ct, res):
     if not specs:
         st.info("No maps yet.")
         return
-    c1, c2, c3 = st.columns([2.2, 1, 1.3])
-    names = list(specs)
-    default = next((i for i, n in enumerate(names) if "Elevation" in n), 0)
-    pick = c1.selectbox("Map", names, index=default, key="mp_pick")
+    from kyc.ui_common import pick as choose
+    topics = list(dict.fromkeys(n.split(" · ", 1)[0] for n in specs))
+    st.markdown(f"**{len(specs)} maps in {len(topics)} topics.** Pick a topic, then a map. Every choice is shown below.")
+    t0 = next((n.split(" · ", 1)[0] for n in specs if "Elevation" in n), topics[0])
+    topic = choose("Topic", topics, key="mp_topic", default=t0,
+                   format_func=lambda t: f"{t} ({sum(1 for n in specs if n.startswith(t + ' · '))})")
+    in_topic = [n for n in specs if n.startswith(topic + " · ")]
+    pick = choose("Map", in_topic, key=f"mp_map_{topic}", default=next((n for n in in_topic if "Elevation" in n), in_topic[0]),
+                  format_func=lambda n: n.split(" · ", 1)[1], chips_max=30)
+    c2, c3, c4 = st.columns([1, 1.8, 1.4])
     opacity = c2.slider("Opacity", 0.1, 1.0, 0.8, 0.05, key="mp_op")
-    base = c3.selectbox("Base map", ["Light map", "Satellite", "Street map", "Topographic", "Dark map"], key="mp_base")
-    o1, o2, o3, o4 = st.columns(4)
+    base = c3.segmented_control("Base map", ["Light map", "Satellite", "Street map", "Topographic", "Dark map"],
+                                default="Light map", key="mp_base") or "Light map"
+    imd = c4.segmented_control("IMD cells", ["Off", "Rainfall 0.25°", "Temperature 1°"], default="Off",
+                               key="mp_imd") or "Off"
+    o1, o2, o3 = st.columns(3)
     show_sub = o1.toggle("Subbasins", value=False, key="mp_sub")
     show_str = o2.toggle("Streams", value=True, key="mp_str")
     shade = o3.toggle("Hill shading", value="Elevation" in pick, key=f"mp_shade_{pick}",
                       help="Shades the map by the terrain so hills and valleys stand out.")
-    imd = o4.selectbox("IMD cells", ["Off", "Rainfall 0.25°", "Temperature 1°"], key="mp_imd")
     spec = specs[pick]
     key = (pick, shade)
     cache = ss.setdefault("overlays", {})
