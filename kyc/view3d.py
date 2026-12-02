@@ -9,7 +9,9 @@ import math
 import numpy as np
 
 TERRAIN_TILES = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
-TEXTURES = {"Satellite (Esri World Imagery)":
+APP_TERRAIN = "Terrain colours, streams and boundary (from the app's DEM)"
+TEXTURES = {APP_TERRAIN: None,
+            "Satellite (Esri World Imagery)":
             "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
             "Topographic map (OpenTopoMap)": "https://a.tile.opentopomap.org/{z}/{x}/{y}.png",
             "Street map (OpenStreetMap)": "https://tile.openstreetmap.org/{z}/{x}/{y}.png"}
@@ -59,31 +61,93 @@ def view_state(ct):
     return dict(longitude=(x0 + x1) / 2, latitude=(y0 + y1) / 2 - span * 0.12, zoom=zoom, pitch=55, bearing=-15)
 
 
-def deck(ct, exaggeration=2.0, texture=list(TEXTURES)[0], streams=True):
-    import pydeck as pdk
-    e = float(exaggeration)
-    layers = [pdk.Layer("TerrainLayer", id="terrain", elevation_data=TERRAIN_TILES, texture=TEXTURES[texture],
-                        elevation_decoder={"rScaler": 256 * e, "gScaler": e, "bScaler": e / 256, "offset": -32768 * e},
-                        max_zoom=14, strategy="no-overlap")]
-    simp = ct.boundary.geometry.simplify(0.0004)
-    layers.append(pdk.Layer("PathLayer", id="boundary", data=[{"path": p} for p in _lift(ct, simp, e, 25)],
-                            get_path="path", get_color=[232, 163, 61], width_min_pixels=3, get_width=3))
+def _png_url(rgba):
+    import base64
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(rgba).save(buf, format="PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _to_lonlat(ct, max_side):
+    """The DEM re-gridded to longitude/latitude around the catchment (for deck.gl, which drapes in lon/lat)."""
+    from rasterio.warp import reproject, Resampling
+    from rasterio.transform import from_bounds
+    x0, y0, x1, y1 = ct.boundary.total_bounds
+    pad = max(x1 - x0, y1 - y0) * 0.12
+    w, s_, e, n = x0 - pad, y0 - pad, x1 + pad, y1 + pad
+    aspect = (e - w) * math.cos(math.radians((s_ + n) / 2)) / (n - s_)
+    nx = int(max_side if aspect >= 1 else max_side * aspect)
+    ny = int(max_side if aspect < 1 else max_side / aspect)
+    nx, ny = max(nx, 16), max(ny, 16)
+    tr = from_bounds(w, s_, e, n, nx, ny)
+    out = np.full((ny, nx), np.nan, dtype="float32")
+    reproject(ct.dem.astype("float32"), out, src_transform=ct.grid.transform, src_crs=ct.grid.crs,
+              dst_transform=tr, dst_crs="EPSG:4326", resampling=Resampling.bilinear, src_nodata=np.nan,
+              dst_nodata=np.nan)
+    if np.isnan(out).all():
+        raise RuntimeError("The DEM does not cover the view.")
+    _to_lonlat.empty = np.isnan(out)
+    out = np.where(np.isnan(out), np.nanmin(out), out)
+    return out, tr, (w, s_, e, n)
+
+
+def terrain_images(ct, elev_side=512, tex_side=1400, streams=True):
+    """Two pictures for deck.gl: the heights (Terrarium colour code) and the ground cover (shaded relief with the
+    streams and the boundary painted on), on exactly the same lon/lat box."""
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LightSource, LinearSegmentedColormap
+    from rasterio.features import rasterize
+    z, _, bounds = _to_lonlat(ct, elev_side)
+    v = z.astype("float64") + 32768.0
+    r = np.floor(v / 256); g = np.floor(v - r * 256); b = np.floor((v - np.floor(v)) * 256)
+    elev = np.dstack([r, g, b, np.full_like(r, 255)]).astype("uint8")
+    zt, tr, _ = _to_lonlat(ct, tex_side)
+    cmap = LinearSegmentedColormap.from_list("land", plt.get_cmap("terrain")(np.linspace(0.25, 0.95, 256)))
+    ls = LightSource(azdeg=315, altdeg=40)
+    lat_m = 111320.0
+    dx = abs(tr.a) * lat_m * math.cos(math.radians((bounds[1] + bounds[3]) / 2)); dy = abs(tr.e) * lat_m
+    rgb = ls.shade(zt, cmap=cmap, vert_exag=1.5, blend_mode="soft", dx=dx, dy=dy,
+                   vmin=float(np.percentile(zt, 1)), vmax=float(np.percentile(zt, 99)))[..., :3]
+    shp = zt.shape
+    inside = rasterize([(geom, 1) for geom in ct.boundary.to_crs("EPSG:4326").geometry], out_shape=shp,
+                       transform=tr, fill=0).astype(bool)
+    rgb[~inside] = rgb[~inside] * 0.55 + 0.45                                 # fade the land outside
+    img = (rgb * 255).astype("uint8")
+    img[_to_lonlat.empty] = (205, 205, 205)                                   # no DEM there
     if streams and ct.stream_lines is not None and len(ct.stream_lines):
         sl = ct.stream_lines.to_crs("EPSG:4326")
-        order_col = next((c for c in sl.columns if "order" in c.lower()), None)
-        data = []
-        for _, row in sl.iterrows():
-            o = int(row[order_col]) if order_col else 1
-            for p in _lift(ct, [row.geometry.simplify(0.0003)], e, 12):
-                data.append({"path": p, "w": 1 + o})
-        layers.append(pdk.Layer("PathLayer", id="streams", data=data, get_path="path", get_color=[70, 160, 255],
-                                get_width="w", width_units="pixels", width_min_pixels=1))
-    o = ct.outlet
-    oz = _lift(ct, [__import__("shapely.geometry", fromlist=["Point"]).Point(o).buffer(1e-5)], e, 40)
-    if oz:
-        layers.append(pdk.Layer("ScatterplotLayer", id="outlet",
-                                data=[{"p": oz[0][0]}], get_position="p", get_radius=6, radius_units="pixels",
-                                get_fill_color=[214, 39, 40]))
+        oc = next((c for c in sl.columns if "order" in c.lower()), None)
+        width_px = max(1.0, tex_side / 700)
+        for o in sorted(sl[oc].unique()) if oc else [1]:
+            part = sl[sl[oc] == o] if oc else sl
+            buf = part.geometry.buffer(abs(tr.a) * width_px * (0.5 + 0.35 * (o - 1)))
+            m = rasterize([(gm, 1) for gm in buf if gm is not None and not gm.is_empty], out_shape=shp,
+                          transform=tr, fill=0, all_touched=True).astype(bool)
+            img[m] = (40, 120, 235)
+    edge = ct.boundary.to_crs("EPSG:4326").boundary.buffer(abs(tr.a) * max(1.5, tex_side / 500))
+    m = rasterize([(gm, 1) for gm in edge], out_shape=shp, transform=tr, fill=0, all_touched=True).astype(bool)
+    img[m] = (232, 163, 61)
+    tex = np.dstack([img, np.full(shp, 255, dtype="uint8")])
+    return _png_url(elev), _png_url(tex), list(bounds)
+
+
+def deck(ct, exaggeration=2.0, texture=APP_TERRAIN, streams=True):
+    import pydeck as pdk
+    e = float(exaggeration)
+    decoder = {"rScaler": 256 * e, "gScaler": e, "bScaler": e / 256, "offset": -32768 * e}
+    if TEXTURES.get(texture) is None:
+        elev, tex, bounds = terrain_images(ct, streams=streams)
+        layers = [pdk.Layer("TerrainLayer", id="terrain-app", elevation_data=elev, texture=tex, bounds=bounds,
+                            elevation_decoder=decoder, mesh_max_error=2)]
+    else:
+        layers = [pdk.Layer("TerrainLayer", id="terrain-tiles", elevation_data=TERRAIN_TILES, texture=TEXTURES[texture],
+                            elevation_decoder=decoder, max_zoom=14, strategy="no-overlap")]
+        simp = ct.boundary.geometry.simplify(0.0004)
+        layers.append(pdk.Layer("PathLayer", id="boundary", data=[{"path": p} for p in _lift(ct, simp, e, 30)],
+                                get_path="path", get_color=[232, 163, 61], width_units="pixels", get_width=3,
+                                width_min_pixels=2))
     return pdk.Deck(layers=layers, initial_view_state=pdk.ViewState(**view_state(ct)), map_provider=None,
                     map_style=None, tooltip=False)
 

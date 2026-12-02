@@ -57,12 +57,29 @@ def admin_layer(level="ADM2"):
     return gpd.read_file(cached)
 
 
-def _pop_geojson(boundary):
+def _pop_geojson(boundary, max_chars=2000):
+    """The catchment outline as short GeoJSON. WorldPop takes it inside the web address, and addresses longer
+    than a few thousand characters are refused (error 414), so the outline is simplified step by step until it
+    is short. The population total hardly changes: the simplified outline adds and removes thin slivers."""
+    from shapely.geometry import mapping
     geom = boundary.geometry.iloc[0]
-    tol = 0.002 if geom.area < 1 else 0.01               # simpler outline for big catchments: faster, same total
-    geom = geom.simplify(tol)
+    if geom.geom_type == "MultiPolygon":
+        geom = max(geom.geoms, key=lambda g: g.area)
+    span = max(geom.bounds[2] - geom.bounds[0], geom.bounds[3] - geom.bounds[1])
+    tol = span / 400
+    for _ in range(12):
+        g = geom.simplify(tol, preserve_topology=True)
+        if g.geom_type == "MultiPolygon":
+            g = max(g.geoms, key=lambda x: x.area)
+        coords = [[round(x, 4), round(y, 4)] for x, y in g.exterior.coords]
+        gj = json.dumps({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {},
+                         "geometry": {"type": "Polygon", "coordinates": [coords]}}]}, separators=(",", ":"))
+        if len(gj) <= max_chars:
+            return gj
+        tol *= 1.6
+    hull = [[round(x, 4), round(y, 4)] for x, y in geom.convex_hull.simplify(span / 50).exterior.coords]
     return json.dumps({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {},
-                       "geometry": json.loads(gpd.GeoSeries([geom]).to_json())["features"][0]["geometry"]}]})
+                       "geometry": {"type": "Polygon", "coordinates": [hull]}}]}, separators=(",", ":"))
 
 
 _POP = {}
@@ -90,8 +107,49 @@ def worldpop_total(boundary, year=2020, wait_s=150):
         js = _get(WORLDPOP_TASK.format(tid), 30).json()
         js.setdefault("taskid", tid)
     pop = float(js["data"]["total_population"])
+    try:                                    # correct for the area the simplified outline gained or lost
+        from shapely.geometry import shape
+        simple = shape(json.loads(gj)["features"][0]["geometry"])
+        ratio = boundary.geometry.iloc[0].area / simple.area
+        if 0.7 < ratio < 1.3:
+            pop *= ratio
+    except Exception:  # noqa: BLE001
+        pass
     _POP[key] = pop
     return pop
+
+
+def admin_figure(r, ct, adm, states, name_col="shapeName"):
+    """Map: the catchment with the districts (thin lines, names) and states (thick lines) around it."""
+    import matplotlib.pyplot as plt
+    from shapely.geometry import box as sbox
+    x0, y0, x1, y1 = ct.boundary.total_bounds
+    pad = max(x1 - x0, y1 - y0) * 0.35 + 0.05
+    view = sbox(x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+    near = adm[adm.intersects(view)].copy()
+    near["geometry"] = near.geometry.intersection(view)
+    fig, ax = plt.subplots(figsize=(7.5, 6.5))
+    near.plot(ax=ax, facecolor="#f3f1ea", edgecolor="#8a8a8a", linewidth=0.7)
+    ct.boundary.plot(ax=ax, facecolor="#2a78d6", alpha=0.25, edgecolor="#e8a33d", linewidth=2.2)
+    if states is not None:
+        sn = states[states.intersects(view)].copy()
+        sn["geometry"] = sn.geometry.intersection(view)
+        sn.boundary.plot(ax=ax, color="#333333", linewidth=1.8)
+    for _, row in near.iterrows():
+        if row.geometry.is_empty or row.geometry.area < (view.area * 0.01):
+            continue
+        p = row.geometry.representative_point()
+        ax.annotate(str(row[name_col]), (p.x, p.y), ha="center", va="center", fontsize=8, color="#333333",
+                    bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.7))
+    ax.set_xlim(view.bounds[0], view.bounds[2]); ax.set_ylim(view.bounds[1], view.bounds[3])
+    ax.set_aspect(1 / np.cos(np.radians((y0 + y1) / 2)))
+    ax.set_xlabel("Longitude (°E)"); ax.set_ylabel("Latitude (°N)")
+    ax.set_title("Districts (thin lines) and states (thick lines) around the catchment (blue)", fontsize=10)
+    fig.tight_layout()
+    r.fig("Districts and states", fig)
+    lay = gpd.GeoDataFrame({"Name": near[name_col].astype(str).values, "Type": "District"}, geometry=near.geometry.values,
+                           crs=near.crs)
+    r.layers["Districts (geoBoundaries)"] = lay.to_crs("EPSG:4326")
 
 
 def run(ct, water=None, progress=None, admin=None):
@@ -132,6 +190,14 @@ def run(ct, water=None, progress=None, admin=None):
                 pass
             out = out.sort_values("Area in catchment (km²)", ascending=False).reset_index(drop=True)
             r.tables["Districts in the catchment"] = out
+            try:
+                st_layer = P.get(("adm1",), admin_layer, "ADM1")
+            except Exception:  # noqa: BLE001
+                st_layer = None
+            try:
+                admin_figure(r, ct, adm, st_layer, name_col)
+            except Exception:  # noqa: BLE001
+                pass
             r.metric("Districts", len(out), ", ".join(out["District"].head(4)))
             r.extra["districts"] = list(out["District"])
     except Exception as e:  # noqa: BLE001
@@ -152,6 +218,7 @@ def run(ct, water=None, progress=None, admin=None):
             r.metric("Main named rivers (OSM)", len(water.extra["rivers"]), ", ".join(water.extra["rivers"][:4]))
         if water.extra.get("towns"):
             r.tables["Towns and cities inside (OpenStreetMap)"] = pd.DataFrame({"Town or city": water.extra["towns"]})
-    r.notes.append("District and state outlines come from geoBoundaries (open data). They are for quick reference only and "
-                   "may not match the official Survey of India boundaries. Population is the WorldPop 2020 estimate.")
+    r.notes.append("District and state outlines come from geoBoundaries (open data) and are for quick reference only: "
+                   "they may not match the official Survey of India boundaries. Population is the WorldPop 2020 estimate "
+                   "for the catchment outline.")
     return r

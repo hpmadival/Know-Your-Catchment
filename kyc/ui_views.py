@@ -77,16 +77,19 @@ def satellite(ct):
 def view3d(ct):
     from . import view3d as V
     _hint("Turn and tilt the catchment in 3D: <b>drag</b> to move, <b>right-drag</b> (or Ctrl + drag) to rotate and tilt, "
-          "<b>scroll</b> to zoom. Heights are stretched so hills stand out. Orange is the boundary, blue the streams.")
+          "<b>scroll</b> to zoom. Heights are stretched so hills stand out. Orange is the boundary, blue the streams, "
+          "and the land outside the catchment is faded.")
     c = st.columns([1.2, 1.4, 1, 1])
     mode = c[0].radio("View", ["Interactive", "Picture"], horizontal=True, key="v3_mode",
                       help="Interactive needs internet map tiles; Picture is drawn from the app's own DEM.")
     tex = pick("Ground cover", list(V.TEXTURES), key="v3_tex", where=c[1])
     ex = c[2].slider("Stretch heights", 1.0, 6.0, 2.0, 0.5, key="v3_ex")
-    streams = c[3].toggle("Streams", value=True, key="v3_streams")
+    streams = c[3].toggle("Streams", value=True, key="v3_streams", disabled=tex != V.APP_TERRAIN,
+                          help="Shown on the app's own terrain. The satellite view shows the boundary only.")
     if mode == "Interactive":
         try:
-            st.pydeck_chart(V.deck(ct, ex, tex, streams), height=620)
+            with st.spinner("Building the 3D terrain…"):
+                st.pydeck_chart(V.deck(ct, ex, tex, streams), height=620)
         except Exception as e:  # noqa: BLE001
             st.warning(f"The interactive view could not be drawn ({e}). Showing the picture instead.")
             mode = "Picture"

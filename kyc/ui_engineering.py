@@ -90,14 +90,19 @@ def water_balance(ct, inp):
         tooltip=["Month", "Part", alt.Tooltip("mm:Q", format=",.0f")]).properties(height=300,
                                                                                title="The average year")
     st.altair_chart(bars, width="stretch")
-    sw = clim.reset_index()[["Month", "Soil water at month end (mm)"]]
-    st.altair_chart(alt.Chart(sw).mark_area(opacity=0.6, color="#8c6d46").encode(
-        alt.X("Month:N", sort=order, title=None), alt.Y("Soil water at month end (mm):Q", scale=alt.Scale(domain=[0, cap]))
-    ).properties(height=160, title="Water in the bucket at the end of each month"), width="stretch")
+    sw = pd.DataFrame({"Month number": range(1, len(clim) + 1), "Month": list(clim.index),
+                       "Soil water (mm)": clim["Soil water at month end (mm)"].values.round(1)})
+    st.altair_chart(alt.Chart(sw).mark_bar(color="#8c6d46", opacity=0.85).encode(
+        alt.X("Month:N", sort=order, title=None, axis=alt.Axis(labelAngle=0)),
+        alt.Y("Soil water (mm):Q", scale=alt.Scale(domain=[0, float(cap)]), title="Water in the bucket (mm)"),
+        tooltip=["Month", "Soil water (mm)"]).properties(
+        height=220, title=f"Water in the bucket at the end of each month (full bucket = {cap:,.0f} mm)"),
+        width="stretch")
     flow = st.session_state.get("fl_raw")
     if flow is not None:
         qm = (flow * 86.4 / ct.area_km2).resample("MS").sum(min_count=25)
         both = pd.DataFrame({"Model runoff (mm)": wb["Runoff (mm)"], "Observed runoff (mm)": qm}).dropna()
+        both.index.name = "Month"
         if len(both) >= 12:
             nse = G.nse(both["Observed runoff (mm)"].values, both["Model runoff (mm)"].values)
             st.markdown(f"**Check against your streamflow:** {len(both)} months overlap, monthly NSE = **{nse:.2f}** "
@@ -317,12 +322,13 @@ def future_climate(ct, inp):
     mt = K.monthly_chart_table(data)
     agg = mt.groupby(["Period", "Month"])["Rainfall (mm)"].agg(["median", "min", "max"]).reset_index()
     agg["Month name"] = agg["Month"].map(lambda m: pd.Timestamp(2000, m, 1).strftime("%b"))
-    order = [pd.Timestamp(2000, m, 1).strftime("%b") for m in range(1, 13)]
-    band = alt.Chart(agg).mark_area(opacity=0.18).encode(alt.X("Month name:N", sort=order, title=None),
-                                                         alt.Y("min:Q", title="Rainfall (mm per month)"), alt.Y2("max:Q"),
-                                                         alt.Color("Period:N"))
-    line = alt.Chart(agg).mark_line(point=True).encode(alt.X("Month name:N", sort=order), alt.Y("median:Q"),
-                                                       alt.Color("Period:N", scale=alt.Scale(range=["#2a78d6", "#e34948"])),
+    xm = alt.X("Month:Q", title=None, scale=alt.Scale(domain=[1, 12], nice=False),
+               axis=alt.Axis(values=list(range(1, 13)), labelExpr="['Jan','Feb','Mar','Apr','May','Jun','Jul',"
+                                                                   "'Aug','Sep','Oct','Nov','Dec'][datum.value - 1]"))
+    colour = alt.Color("Period:N", scale=alt.Scale(range=["#2a78d6", "#e34948"]))
+    band = alt.Chart(agg).mark_area(opacity=0.18).encode(xm, alt.Y("min:Q", title="Rainfall (mm per month)"),
+                                                         alt.Y2("max:Q"), colour)
+    line = alt.Chart(agg).mark_line(point=True).encode(xm, alt.Y("median:Q"), colour,
                                                        tooltip=["Period", "Month name", alt.Tooltip("median:Q", format=",.0f")])
     st.altair_chart((band + line).properties(height=280, title="Monthly rainfall in the models (line: middle model, "
                                                               "band: all models)"), width="stretch")

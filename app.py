@@ -36,6 +36,29 @@ if not getattr(_DG.download_button, "_kyc", False):
     _DG.download_button = _download_button
     st.download_button = _download_button.__get__(st._main)
 
+# Chip rows and button rows wrap onto more lines instead of scrolling sideways (scrolling hid most choices).
+def _wrapping(orig):
+    def f(self, *a, **k):
+        k.setdefault("wrap", True)
+        try:
+            return orig(self, *a, **k)
+        except TypeError:
+            k.pop("wrap", None)
+            return orig(self, *a, **k)
+    f._kyc = True
+    return f
+
+
+for _wname in ("pills", "segmented_control"):
+    _o = getattr(_DG, _wname, None)
+    if _o is not None and not getattr(_o, "_kyc", False):
+        setattr(_DG, _wname, _wrapping(_o))
+        setattr(st, _wname, getattr(_DG, _wname).__get__(st._main))
+
+# Charts: column names with dots, like "Rainy days (2.5 mm or more)", no longer give empty charts.
+from kyc import altfix as _altfix  # noqa: E402
+_altfix.install()
+
 # After an update on Streamlit Cloud, the server can keep old copies of the app's own modules in memory.
 # If any file in kyc/ is newer than what is loaded, reload them all (twice, so modules that import each
 # other all see the new versions).
@@ -62,7 +85,7 @@ from kyc.jobs import heavy, heavy_job  # noqa: E402
 
 QUEUED = "Another visitor's job is running on the server. Yours starts automatically as soon as it finishes…"
 
-VERSION = "2026-12-01d · Part 2 complete (Engineering Lab, future climate, GR4J, satellite, 3D, compare)"
+VERSION = "2026-12-01e · fixes: chip rows wrap, charts with dots, 3D view, WorldPop, Context map"
 HERE = os.path.dirname(os.path.abspath(__file__))
 TODAY = datetime.date.today()
 LAST_YEAR = TODAY.year - 1 if TODAY.month >= 6 else TODAY.year - 2   # latest year IMD has usually published
@@ -527,8 +550,8 @@ def area_section():
     def nearest(n):
         return min(allowed, key=lambda v: abs(counts[v] - n)) if allowed else ct.stream_threshold_km2
     with st.container(border=True, key="thr_box"):
-        st.markdown("### 🎚️ Step ①b · Choose how many subbasins (this sets how fast the report is)")
-        st.markdown("<div class='thr-why'>Every stream reach gets its own subbasin, and the report works out weather "
+        st.markdown("### 🎚️ Step ①b · Choose how many subbasins")
+        st.markdown("<div class='thr-why'><b>This sets how fast the report is.</b> Every stream reach gets its own subbasin, and the report works out weather "
                     "and results <b>for each subbasin</b>. So: <b>fewer subbasins = faster report</b>. Pick a button, "
                     "or slide: ⬅️ left for more, smaller subbasins (detail for SWAT or HEC-HMS), ➡️ right for fewer, "
                     "bigger ones (quicker, enough to know the catchment).</div>", unsafe_allow_html=True)
