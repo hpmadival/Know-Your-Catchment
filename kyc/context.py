@@ -83,11 +83,77 @@ def _pop_geojson(boundary, max_chars=2000):
 
 
 _POP = {}
+POP_YEAR = 2025
+POP_URL = ("https://data.worldpop.org/GIS/Population/Global_2015_2030/R2025A/{y}/IND/v1/1km_ua/constrained/"
+           "ind_pop_{y}_CN_1km_R2025A_UA_v1.tif")
+POP_LOCAL = os.path.join(DATA, "india-population-1km.tif")      # optional copy kept in the app's data folder
 
 
-def worldpop_total(boundary, year=2020, wait_s=150):
-    """WorldPop total population. Uses WorldPop's 'run in the background' mode and checks back every few seconds,
-    which is far more reliable for big areas than waiting on one long request."""
+def _pop_file(year=POP_YEAR):
+    """WorldPop's 1 km population map of India (one 16 MB file): the app's own copy, a cached download, or a
+    fresh download (kept for the rest of the server's life)."""
+    if os.path.exists(POP_LOCAL):
+        return POP_LOCAL
+    os.makedirs(CACHE, exist_ok=True)
+    path = os.path.join(CACHE, f"worldpop-india-{year}-1km.tif")
+    if os.path.exists(path) and os.path.getsize(path) > 1_000_000:
+        return path
+    r = _get(POP_URL.format(y=year), 240, tries=2, stream=False)
+    with open(path + ".part", "wb") as f:
+        f.write(r.content)
+    os.replace(path + ".part", path)
+    return path
+
+
+def population_from_map(boundary, year=POP_YEAR):
+    """People inside the catchment: the sum of the 1 km cells, each counted by the share of it that lies inside."""
+    import rasterio
+    from rasterio.features import rasterize
+    from rasterio.windows import from_bounds
+    geom = boundary.to_crs("EPSG:4326").geometry.iloc[0]
+    with rasterio.open(_pop_file(year)) as src:
+        if geom.is_empty:
+            raise RuntimeError("empty outline")
+        f = from_bounds(*geom.bounds, transform=src.transform)
+        c0, r0 = max(int(np.floor(f.col_off)) - 1, 0), max(int(np.floor(f.row_off)) - 1, 0)
+        c1 = min(int(np.ceil(f.col_off + f.width)) + 1, src.width)
+        r1 = min(int(np.ceil(f.row_off + f.height)) + 1, src.height)
+        if c1 <= c0 or r1 <= r0:
+            raise RuntimeError("the catchment is outside the population map")
+        w = rasterio.windows.Window(c0, r0, c1 - c0, r1 - r0)
+        a = src.read(1, window=w, boundless=False).astype("float64")
+        tr = src.window_transform(w)
+        nod = src.nodata
+    a[(a < 0) | ~np.isfinite(a)] = 0
+    if nod is not None:
+        a[a == nod] = 0
+    # share of each cell inside the outline: draw the outline on a 10x finer grid and count
+    k = 10
+    fine = rasterize([(geom, 1)], out_shape=(a.shape[0] * k, a.shape[1] * k),
+                     transform=tr * tr.scale(1 / k, 1 / k), fill=0, all_touched=False, dtype="uint8")
+    share = fine.reshape(a.shape[0], k, a.shape[1], k).mean(axis=(1, 3))
+    return float((a * share).sum())
+
+
+def worldpop_total(boundary, year=POP_YEAR, wait_s=150):
+    """Total population in the catchment. First from WorldPop's 1 km map of India (reliable, one download);
+    if that fails, from WorldPop's older online service."""
+    key = ("map", boundary.geometry.iloc[0].wkt[:300], year)
+    if key in _POP:
+        return _POP[key]
+    try:
+        pop = population_from_map(boundary, year)
+        _POP[key] = pop
+        return pop
+    except Exception as first:  # noqa: BLE001
+        try:
+            return worldpop_api_total(boundary, 2020, wait_s)
+        except Exception as second:  # noqa: BLE001
+            raise RuntimeError(f"map: {str(first)[:80]}; service: {str(second)[:80]}") from second
+
+
+def worldpop_api_total(boundary, year=2020, wait_s=150):
+    """WorldPop's older online service (background mode, checked every few seconds)."""
     gj = _pop_geojson(boundary)
     key = (gj, year)
     if key in _POP:
@@ -104,7 +170,10 @@ def worldpop_total(boundary, year=2020, wait_s=150):
         if time.time() - t0 > wait_s:
             raise RuntimeError(f"WorldPop is busy (no result after {wait_s} s). Try again later.")
         time.sleep(3)
-        js = _get(WORLDPOP_TASK.format(tid), 30).json()
+        try:
+            js = _get(WORLDPOP_TASK.format(tid), 30, tries=1).json()
+        except RuntimeError:                # the task can take a moment to appear: keep checking
+            js = {"taskid": tid}
         js.setdefault("taskid", tid)
     pop = float(js["data"]["total_population"])
     try:                                    # correct for the area the simplified outline gained or lost
@@ -206,7 +275,7 @@ def run(ct, water=None, progress=None, admin=None):
     try:
         if progress: progress("Waiting for the WorldPop population count…")
         pop = pop_job.result()
-        r.metric("Population (WorldPop 2020)", f"{pop:,.0f}", "people")
+        r.metric(f"Population (WorldPop {POP_YEAR})", f"{pop:,.0f}", "people")
         r.metric("Population density", round(pop / A, 0), "people per km²")
         r.extra["population"] = pop
     except Exception as e:  # noqa: BLE001
@@ -219,6 +288,6 @@ def run(ct, water=None, progress=None, admin=None):
         if water.extra.get("towns"):
             r.tables["Towns and cities inside (OpenStreetMap)"] = pd.DataFrame({"Town or city": water.extra["towns"]})
     r.notes.append("District and state outlines come from geoBoundaries (open data) and are for quick reference only: "
-                   "they may not match the official Survey of India boundaries. Population is the WorldPop 2020 estimate "
-                   "for the catchment outline.")
+                   "they may not match the official Survey of India boundaries. Population is the WorldPop "
+                   f"{POP_YEAR} estimate (R2025A, 1 km cells, each counted by the share inside the catchment).")
     return r

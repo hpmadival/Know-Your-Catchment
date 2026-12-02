@@ -139,14 +139,15 @@ def deck(ct, exaggeration=2.0, texture=APP_TERRAIN, streams=True):
     decoder = {"rScaler": 256 * e, "gScaler": e, "bScaler": e / 256, "offset": -32768 * e}
     if TEXTURES.get(texture) is None:
         elev, tex, bounds = terrain_images(ct, streams=streams)
-        layers = [pdk.Layer("TerrainLayer", id="terrain-app", elevation_data=elev, texture=tex, bounds=bounds,
+        # pydeck reads plain text as a formula; quotes make it plain text (the pictures are data: addresses)
+        layers = [pdk.Layer("TerrainLayer", id="terrain-app", elevation_data=f'"{elev}"', texture=f'"{tex}"', bounds=bounds,
                             elevation_decoder=decoder, mesh_max_error=2)]
     else:
         layers = [pdk.Layer("TerrainLayer", id="terrain-tiles", elevation_data=TERRAIN_TILES, texture=TEXTURES[texture],
-                            elevation_decoder=decoder, max_zoom=14, strategy="no-overlap")]
+                            elevation_decoder=decoder, max_zoom=14, strategy='"no-overlap"')]
         simp = ct.boundary.geometry.simplify(0.0004)
         layers.append(pdk.Layer("PathLayer", id="boundary", data=[{"path": p} for p in _lift(ct, simp, e, 30)],
-                                get_path="path", get_color=[232, 163, 61], width_units="pixels", get_width=3,
+                                get_path="path", get_color=[232, 163, 61], width_units='"pixels"', get_width=3,
                                 width_min_pixels=2))
     return pdk.Deck(layers=layers, initial_view_state=pdk.ViewState(**view_state(ct)), map_provider=None,
                     map_style=None, tooltip=False)

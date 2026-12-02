@@ -136,7 +136,7 @@ def study_area_paragraph(ct, res):
     if er and "Mean soil loss (RUSLE)" in er.metrics:
         s.append(f"The mean potential soil loss estimated with RUSLE is {er.metrics['Mean soil loss (RUSLE)'][0]:.1f} t/ha/year.")
     if ctx and ctx.extra.get("population"):
-        s.append(f"About {ctx.extra['population']:,.0f} people (WorldPop 2020) live in the catchment.")
+        s.append(f"About {ctx.extra['population']:,.0f} people (WorldPop 2025) live in the catchment.")
     return " ".join(s)
 
 

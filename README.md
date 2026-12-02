@@ -102,8 +102,10 @@ District and state names come from geoBoundaries. To skip that download (and its
 - `data/india-districts.geojson` ← geoBoundaries-IND-ADM2_simplified.geojson
 - `data/india-states.geojson` ← geoBoundaries-IND-ADM1_simplified.geojson
 
-Without them the app downloads the files once per server start and keeps a copy. Population (WorldPop) runs at
-the same time, in WorldPop's background mode, and is checked every few seconds for up to 2½ minutes.
+Without them the app downloads the files once per server start and keeps a copy.
+
+Population comes from WorldPop's 1 km population map of India (R2025A, 2025; one 16 MB file, downloaded once per
+server start). To skip that download too, put the file in `data/india-population-1km.tif`.
 
 ### Big catchments and memory
 

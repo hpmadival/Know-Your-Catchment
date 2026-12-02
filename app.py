@@ -85,7 +85,7 @@ from kyc.jobs import heavy, heavy_job  # noqa: E402
 
 QUEUED = "Another visitor's job is running on the server. Yours starts automatically as soon as it finishes…"
 
-VERSION = "2026-12-01e · fixes: chip rows wrap, charts with dots, 3D view, WorldPop, Context map"
+VERSION = "2026-12-02a · fixes: 3D view settings, population from the WorldPop 1 km map"
 HERE = os.path.dirname(os.path.abspath(__file__))
 TODAY = datetime.date.today()
 LAST_YEAR = TODAY.year - 1 if TODAY.month >= 6 else TODAY.year - 2   # latest year IMD has usually published

@@ -48,7 +48,7 @@ LIMITS = [
      "from OpenStreetMap: big features are usually mapped, small tanks and distributaries often are not. Add your "
      "own lists with 'Your own layers'."),
     ("Boundaries and population", "District and state outlines come from geoBoundaries and may not match official "
-     "Survey of India boundaries. Population is the WorldPop 2020 model estimate."),
+     "Survey of India boundaries. Population is the WorldPop 2025 model estimate (R2025A, 1 km)."),
     ("Internet services", "All data are downloaded live from free public servers. If one is busy, that part is skipped "
      "with a note; run it again later."),
     ("Not for design without checks", "This tool is for quick exploration, teaching and first-cut research. Check key "
